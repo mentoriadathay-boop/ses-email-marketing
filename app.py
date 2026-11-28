@@ -174,6 +174,11 @@ def _now_utc_naive():
 
 UNSPLASH_ACCESS_KEY = os.environ.get('UNSPLASH_ACCESS_KEY', '')
 BREVO_API_KEY = os.environ.get('BREVO_API_KEY', '') or os.environ.get('BREVO_CONVERTMAIL', '')
+# Resend — provedor de envio alternativo. Preferido como seed inicial quando
+# só ele estiver configurado via env var (ver migração em init_db); depois
+# da primeira subida, o provedor ativo passa a ser 100% controlado pela
+# tabela send_provider_config (configurável em Configurações).
+RESEND_API_KEY = os.environ.get('RESEND_API_KEY', '').strip()
 FIRECRAWL_API_KEY = os.environ.get('FIRECRAWL_API_KEY', '')
 HOTMART_TOKEN = os.environ.get('HOTMART_TOKEN', '')
 HOTMART_SECRET = os.environ.get('HOTMART_SECRET', '')
@@ -414,6 +419,16 @@ def init_db():
             active BOOLEAN DEFAULT TRUE,
             created_at TIMESTAMP DEFAULT NOW()
         )''',
+        '''CREATE TABLE IF NOT EXISTS send_provider_config (
+            id INTEGER PRIMARY KEY DEFAULT 1,
+            provider TEXT NOT NULL DEFAULT 'brevo',
+            brevo_api_key TEXT DEFAULT '',
+            resend_api_key TEXT DEFAULT '',
+            sender_email TEXT DEFAULT '',
+            sender_name TEXT DEFAULT '',
+            updated_at TIMESTAMP DEFAULT NOW(),
+            CONSTRAINT send_provider_config_singleton CHECK (id = 1)
+        )''',
         '''CREATE TABLE IF NOT EXISTS cached_emails (
             id SERIAL PRIMARY KEY,
             user_id INTEGER,
@@ -536,6 +551,24 @@ def init_db():
     for n in _NICHOS_SEED:
         conn.execute('INSERT INTO nichos (name) VALUES (%s) ON CONFLICT (name) DO NOTHING', (n,))
 
+    # Provedor de envio: migra as chaves que já existiam como variável de
+    # ambiente (Railway) pra dentro do banco, na primeira vez que o app sobe
+    # com essa tabela vazia — assim quem já tinha BREVO_API_KEY/RESEND_API_KEY
+    # configurada no Railway não perde o envio ao atualizar pra essa versão.
+    try:
+        existing_cfg = conn.execute('SELECT id FROM send_provider_config WHERE id=1').fetchone()
+        if not existing_cfg:
+            seed_provider = 'resend' if RESEND_API_KEY else 'brevo'
+            conn.execute(
+                "INSERT INTO send_provider_config (id, provider, brevo_api_key, resend_api_key) "
+                "VALUES (1, %s, %s, %s)",
+                (seed_provider,
+                 _encrypt_password(BREVO_API_KEY) if BREVO_API_KEY else '',
+                 _encrypt_password(RESEND_API_KEY) if RESEND_API_KEY else ''))
+            conn.commit()
+    except Exception:
+        conn.rollback()
+
     # Migrations idempotentes via bloco DO
     for col_sql in [
         "ALTER TABLE sequence_steps ADD COLUMN ab_subject_b TEXT",
@@ -588,8 +621,14 @@ def init_db():
         "ALTER TABLE email_accounts ADD COLUMN spam_folder TEXT",
         "ALTER TABLE email_accounts ADD COLUMN trash_folder TEXT",
     ]:
+        # commit por item: sem isso, uma falha isolada (ex.: tabela ainda não
+        # criada num banco 100% novo) faz rollback() apagar TODAS as
+        # migrações anteriores já executadas nesta mesma transação, já que
+        # elas nunca tinham sido de fato commitadas — silenciosamente perdia
+        # colunas inteiras (ex.: signature.user_id) num primeiro deploy.
         try:
             conn.execute(f"DO $$ BEGIN {col_sql}; EXCEPTION WHEN duplicate_column THEN NULL; END $$")
+            conn.commit()
         except Exception:
             conn.rollback()
 
@@ -901,12 +940,7 @@ def _generate_password(length=10):
     return ''.join(secrets.choice(chars) for _ in range(length))
 
 def _send_welcome_email(to_email, to_name, password):
-    if not BREVO_API_KEY:
-        return
     try:
-        config = sib_api_v3_sdk.Configuration()
-        config.api_key['api-key'] = BREVO_API_KEY
-        api = sib_api_v3_sdk.TransactionalEmailsApi(sib_api_v3_sdk.ApiClient(config))
         html = f'''<div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:20px">
             <h2 style="color:#1AC78A">Bem-vindo(a) ao ConvertMail!</h2>
             <p>Olá, <strong>{to_name or "cliente"}</strong>!</p>
@@ -920,23 +954,12 @@ def _send_welcome_email(to_email, to_name, password):
             <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
             <p style="color:#999;font-size:0.8rem">ConvertMail — TFA Soluções Digitais</p>
         </div>'''
-        email = sib_api_v3_sdk.SendSmtpEmail(
-            to=[{'email': to_email, 'name': to_name or to_email}],
-            sender={'name': 'ConvertMail', 'email': 'naoresponda@convertmail.com.br'},
-            subject='Bem-vindo ao ConvertMail — Seus dados de acesso',
-            html_content=html
-        )
-        api.send_transac_email(email)
+        _send_system_email(to_email, to_name, 'Bem-vindo ao ConvertMail — Seus dados de acesso', html)
     except Exception as e:
         app.logger.warning('Erro ao enviar email de boas-vindas: %s', e)
 
 def _send_account_deletion_scheduled_email(to_email, to_name, data_exclusao):
-    if not BREVO_API_KEY:
-        return
     try:
-        config = sib_api_v3_sdk.Configuration()
-        config.api_key['api-key'] = BREVO_API_KEY
-        api = sib_api_v3_sdk.TransactionalEmailsApi(sib_api_v3_sdk.ApiClient(config))
         data_fmt = data_exclusao.strftime('%d/%m/%Y')
         html = f'''<div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:20px">
             <h2 style="color:#1AC78A">Exclusão de conta agendada</h2>
@@ -947,23 +970,12 @@ def _send_account_deletion_scheduled_email(to_email, to_name, data_exclusao):
             <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
             <p style="color:#999;font-size:0.8rem">ConvertMail — TFA Soluções Digitais</p>
         </div>'''
-        email = sib_api_v3_sdk.SendSmtpEmail(
-            to=[{'email': to_email, 'name': to_name or to_email}],
-            sender={'name': 'ConvertMail', 'email': 'naoresponda@convertmail.com.br'},
-            subject='ConvertMail — Exclusão de conta agendada',
-            html_content=html
-        )
-        api.send_transac_email(email)
+        _send_system_email(to_email, to_name, 'ConvertMail — Exclusão de conta agendada', html)
     except Exception as e:
         app.logger.warning('Erro ao enviar email de exclusão agendada: %s', e)
 
 def _send_account_deleted_email(to_email, to_name):
-    if not BREVO_API_KEY:
-        return
     try:
-        config = sib_api_v3_sdk.Configuration()
-        config.api_key['api-key'] = BREVO_API_KEY
-        api = sib_api_v3_sdk.TransactionalEmailsApi(sib_api_v3_sdk.ApiClient(config))
         html = f'''<div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:20px">
             <h2 style="color:#1AC78A">Sua conta foi excluída</h2>
             <p>Olá, <strong>{to_name or "cliente"}</strong>!</p>
@@ -972,13 +984,7 @@ def _send_account_deleted_email(to_email, to_name):
             <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
             <p style="color:#999;font-size:0.8rem">ConvertMail — TFA Soluções Digitais</p>
         </div>'''
-        email = sib_api_v3_sdk.SendSmtpEmail(
-            to=[{'email': to_email, 'name': to_name or to_email}],
-            sender={'name': 'ConvertMail', 'email': 'naoresponda@convertmail.com.br'},
-            subject='ConvertMail — Sua conta foi excluída',
-            html_content=html
-        )
-        api.send_transac_email(email)
+        _send_system_email(to_email, to_name, 'ConvertMail — Sua conta foi excluída', html)
     except Exception as e:
         app.logger.warning('Erro ao enviar email de confirmação de exclusão: %s', e)
 
@@ -1377,6 +1383,127 @@ def _acc_password(acc):
     return _decrypt_password(acc['password'])
 
 
+# ── Provedor de envio (Brevo ou Resend) ─────────────────────────────────────
+# Configurável pela própria usuária em Configurações (sem precisar mexer em
+# variável de ambiente no Railway). As chaves de API ficam criptografadas no
+# banco, na mesma linha única (id=1) — é configuração da plataforma inteira,
+# não por usuário, do mesmo jeito que BREVO_API_KEY já era um env var global.
+
+def _get_send_config():
+    conn = get_db()
+    row = conn.execute('SELECT * FROM send_provider_config WHERE id=1').fetchone()
+    conn.close()
+    if not row:
+        return {
+            'provider': 'resend' if RESEND_API_KEY else 'brevo',
+            'brevo_api_key': BREVO_API_KEY, 'resend_api_key': RESEND_API_KEY,
+            'sender_email': '', 'sender_name': '',
+        }
+    return {
+        'provider': row['provider'] or 'brevo',
+        'brevo_api_key': _decrypt_password(row['brevo_api_key']) or '',
+        'resend_api_key': _decrypt_password(row['resend_api_key']) or '',
+        'sender_email': row['sender_email'] or '',
+        'sender_name': row['sender_name'] or '',
+    }
+
+
+def _save_send_config(provider, brevo_api_key=None, resend_api_key=None, sender_email=None, sender_name=None):
+    """brevo_api_key/resend_api_key em branco (None ou '') mantém a chave já
+    salva — mesmo padrão de 'deixe em branco pra manter' das contas de email."""
+    conn = get_db()
+    existing = conn.execute('SELECT * FROM send_provider_config WHERE id=1').fetchone()
+    new_brevo = _encrypt_password(brevo_api_key) if brevo_api_key else (existing['brevo_api_key'] if existing else '')
+    new_resend = _encrypt_password(resend_api_key) if resend_api_key else (existing['resend_api_key'] if existing else '')
+    conn.execute(
+        """INSERT INTO send_provider_config (id, provider, brevo_api_key, resend_api_key, sender_email, sender_name, updated_at)
+           VALUES (1, %s, %s, %s, %s, %s, NOW())
+           ON CONFLICT (id) DO UPDATE SET
+               provider=EXCLUDED.provider, brevo_api_key=EXCLUDED.brevo_api_key,
+               resend_api_key=EXCLUDED.resend_api_key, sender_email=EXCLUDED.sender_email,
+               sender_name=EXCLUDED.sender_name, updated_at=NOW()""",
+        (provider, new_brevo, new_resend, sender_email or '', sender_name or ''))
+    conn.commit()
+    conn.close()
+
+
+def _send_via_active_provider(to_list, subject, html_body, sender_email=None, sender_name=None,
+                               reply_to_email=None, reply_to_name=None, attachments=None,
+                               cc=None, bcc=None, headers=None):
+    """Envia 1 email via o provedor ativo (Brevo ou Resend), escolhido em
+    Configurações > Provedor de Envio. `to_list`: lista de dicts {'email', 'name'?}.
+    `attachments`: lista de dicts {'name', 'content_b64'} (opcional).
+    Levanta RuntimeError com mensagem clara se o provedor ativo não tiver
+    chave configurada, ou se a API responder com erro."""
+    cfg = _get_send_config()
+    sender_email = sender_email or cfg['sender_email'] or 'naoresponda@convertmail.com.br'
+    sender_name = sender_name or cfg['sender_name'] or 'ConvertMail'
+    reply_to_email = reply_to_email or sender_email
+    reply_to_name = reply_to_name or sender_name
+
+    if cfg['provider'] == 'resend':
+        if not cfg['resend_api_key']:
+            raise RuntimeError('Resend selecionado mas sem chave de API configurada. Configure em Configurações > Provedor de Envio.')
+        to_strs = [f"{t['name']} <{t['email']}>" if t.get('name') else t['email'] for t in to_list]
+        payload = {
+            'from': f'{sender_name} <{sender_email}>',
+            'to': to_strs,
+            'subject': subject,
+            'html': html_body,
+            'reply_to': f'{reply_to_name} <{reply_to_email}>',
+        }
+        if cc:
+            payload['cc'] = cc if isinstance(cc, list) else [c.strip() for c in cc.split(',') if c.strip()]
+        if bcc:
+            payload['bcc'] = bcc if isinstance(bcc, list) else [b.strip() for b in bcc.split(',') if b.strip()]
+        if headers:
+            payload['headers'] = headers
+        if attachments:
+            payload['attachments'] = [{'filename': a['name'], 'content': a['content_b64']} for a in attachments]
+        resp = http_requests.post(
+            'https://api.resend.com/emails',
+            headers={'Authorization': f'Bearer {cfg["resend_api_key"]}', 'Content-Type': 'application/json'},
+            json=payload, timeout=30)
+        if resp.status_code >= 300:
+            raise RuntimeError(f'Resend {resp.status_code}: {(resp.text or "")[:500]}')
+        return resp.json() if resp.text else {}
+
+    # Brevo (padrão)
+    if not cfg['brevo_api_key']:
+        raise RuntimeError('Brevo selecionado mas sem chave de API configurada. Configure em Configurações > Provedor de Envio.')
+    payload = {
+        'to': to_list,
+        'sender': {'email': sender_email, 'name': sender_name},
+        'replyTo': {'email': reply_to_email, 'name': reply_to_name},
+        'subject': subject,
+        'htmlContent': html_body,
+    }
+    if cc:
+        payload['cc'] = cc if isinstance(cc, list) else [{'email': c.strip()} for c in cc.split(',') if c.strip()]
+    if bcc:
+        payload['bcc'] = bcc if isinstance(bcc, list) else [{'email': b.strip()} for b in bcc.split(',') if b.strip()]
+    if headers:
+        payload['headers'] = headers
+    if attachments:
+        payload['attachment'] = [{'name': a['name'], 'content': a['content_b64']} for a in attachments]
+    resp = http_requests.post(
+        'https://api.brevo.com/v3/smtp/email',
+        headers={'accept': 'application/json', 'content-type': 'application/json', 'api-key': cfg['brevo_api_key']},
+        json=payload, timeout=30)
+    if resp.status_code >= 300:
+        raise RuntimeError(f'Brevo {resp.status_code}: {(resp.text or "")[:500]}')
+    return resp.json() if resp.text else {}
+
+
+def _send_system_email(to_email, to_name, subject, html_body, sender_email=None, sender_name=None):
+    """Email transacional do sistema (boas-vindas, recuperação de senha,
+    avisos de CRM) — diferente do envio de campanhas da usuária pros clientes dela."""
+    _send_via_active_provider(
+        to_list=[{'email': to_email, 'name': to_name or to_email}],
+        subject=subject, html_body=html_body,
+        sender_email=sender_email, sender_name=sender_name)
+
+
 def _unsub_token(email, seq_id=None, campaign_id=None):
     """HMAC token to prevent third parties from unsubscribing arbitrary emails.
     Uses SECRET_KEY as the signing key — attacker cannot forge without it."""
@@ -1759,30 +1886,15 @@ def send_email_brevo(sender, recipient_email, recipient_name, subject, body_html
     # sender_name explícito (ex: nome do Kit de Marca da campanha) tem
     # prioridade sobre o nome global de Configurações — permite ter
     # "duas identidades" (negócios diferentes) usando o mesmo email.
-    sender_info = {'email': sender, 'name': (sender_name or '').strip() or get_sender_name()}
+    sender_final_name = (sender_name or '').strip() or get_sender_name()
 
-    # HTTP direto pra API Brevo (não passa pelo SDK)
-    payload = {
-        'to': to_list,
-        'sender': sender_info,
-        'replyTo': sender_info,
-        'subject': personalized_subject,
-        'htmlContent': personalized_body,
-    }
-    resp = http_requests.post(
-        'https://api.brevo.com/v3/smtp/email',
-        headers={
-            'accept': 'application/json',
-            'content-type': 'application/json',
-            'api-key': BREVO_API_KEY,
-        },
-        json=payload,
-        timeout=30,
+    return _send_via_active_provider(
+        to_list=to_list,
+        subject=personalized_subject,
+        html_body=personalized_body,
+        sender_email=sender,
+        sender_name=sender_final_name,
     )
-    if resp.status_code >= 300:
-        body_snippet = (resp.text or '')[:500]
-        raise RuntimeError(f'Brevo {resp.status_code}: {body_snippet}')
-    return resp.json() if resp.text else {}
 
 # ── Prospecção / Extração de Leads ───────────────────────────────────────────
 
@@ -2115,8 +2227,9 @@ def processar_cadencias():
         conn.close()
         return
 
-    if not BREVO_API_KEY:
-        print(f"[processar_cadencias] ERRO: BREVO_API_KEY não configurada — {len(pending)} envio(s) pendente(s) não processado(s).", flush=True)
+    _cfg = _get_send_config()
+    if not (_cfg['brevo_api_key'] or _cfg['resend_api_key']):
+        print(f"[processar_cadencias] ERRO: nenhum provedor de email configurado — {len(pending)} envio(s) pendente(s) não processado(s).", flush=True)
         conn.close()
         return
 
@@ -2309,6 +2422,7 @@ def require_db_and_auth():
         return render_template('setup.html',
                                db_url_set=bool(DATABASE_URL),
                                brevo_set=bool(BREVO_API_KEY),
+                               resend_set=bool(RESEND_API_KEY),
                                db_error=_db_error), 503
     if request.endpoint and request.endpoint not in _PUBLIC_ENDPOINTS:
         if 'user_id' not in session:
@@ -2429,6 +2543,7 @@ def setup_page():
     return render_template('setup.html',
                            db_url_set=bool(DATABASE_URL),
                            brevo_set=bool(BREVO_API_KEY),
+                           resend_set=bool(RESEND_API_KEY),
                            db_error=_db_error), 503
 
 # ── Autenticação ─────────────────────────────────────────────────────────────
@@ -2562,32 +2677,22 @@ def esqueci_senha():
                      (generate_password_hash(password), user['id']))
         conn.commit()
         conn.close()
-        if BREVO_API_KEY:
-            try:
-                config = sib_api_v3_sdk.Configuration()
-                config.api_key['api-key'] = BREVO_API_KEY
-                api = sib_api_v3_sdk.TransactionalEmailsApi(sib_api_v3_sdk.ApiClient(config))
-                html = f'''<div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:20px">
-                    <h2 style="color:#1AC78A">Recuperação de Senha</h2>
-                    <p>Olá, <strong>{user["name"] or "cliente"}</strong>!</p>
-                    <p>Sua senha do ConvertMail foi redefinida. Aqui está sua nova senha:</p>
-                    <div style="background:#f5f5f5;padding:20px;border-radius:8px;margin:20px 0">
-                        <p><strong>Nova senha:</strong> {password}</p>
-                    </div>
-                    <p>Acesse a plataforma: <a href="{APP_URL}/login" style="color:#1AC78A;font-weight:bold">{APP_URL}/login</a></p>
-                    <p style="color:#999;font-size:0.85rem">Recomendamos alterar sua senha após o login.</p>
-                    <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
-                    <p style="color:#999;font-size:0.8rem">ConvertMail — Email Marketing com IA</p>
-                </div>'''
-                smtp_email = sib_api_v3_sdk.SendSmtpEmail(
-                    to=[{'email': user['email'], 'name': user['name'] or user['email']}],
-                    sender={'name': 'ConvertMail', 'email': 'naoresponda@convertmail.com.br'},
-                    subject='ConvertMail — Sua nova senha',
-                    html_content=html
-                )
-                api.send_transac_email(smtp_email)
-            except Exception as e:
-                app.logger.warning('Erro ao enviar email de recuperação: %s', e)
+        try:
+            html = f'''<div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:20px">
+                <h2 style="color:#1AC78A">Recuperação de Senha</h2>
+                <p>Olá, <strong>{user["name"] or "cliente"}</strong>!</p>
+                <p>Sua senha do ConvertMail foi redefinida. Aqui está sua nova senha:</p>
+                <div style="background:#f5f5f5;padding:20px;border-radius:8px;margin:20px 0">
+                    <p><strong>Nova senha:</strong> {password}</p>
+                </div>
+                <p>Acesse a plataforma: <a href="{APP_URL}/login" style="color:#1AC78A;font-weight:bold">{APP_URL}/login</a></p>
+                <p style="color:#999;font-size:0.85rem">Recomendamos alterar sua senha após o login.</p>
+                <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
+                <p style="color:#999;font-size:0.8rem">ConvertMail — Email Marketing com IA</p>
+            </div>'''
+            _send_system_email(user['email'], user['name'], 'ConvertMail — Sua nova senha', html)
+        except Exception as e:
+            app.logger.warning('Erro ao enviar email de recuperação: %s', e)
         flash('Se esse email estiver cadastrado, você receberá uma nova senha.', 'info')
         return render_template('esqueci_senha.html')
     return render_template('esqueci_senha.html')
@@ -3625,11 +3730,35 @@ def api_progresso(campaign_id):
 
 @app.route('/api/verificar-ses')
 def api_verificar_ses():
-    if not BREVO_API_KEY:
-        return jsonify({'ok': False, 'erro': 'BREVO_API_KEY não configurada. Adicione no Railway em Variables.'}), 500
+    cfg = _get_send_config()
+    if cfg['provider'] == 'resend':
+        if not cfg['resend_api_key']:
+            return jsonify({'ok': False, 'erro': 'Resend selecionado mas sem chave de API. Configure em Configurações.'}), 500
+        try:
+            resp = http_requests.get(
+                'https://api.resend.com/domains',
+                headers={'Authorization': f'Bearer {cfg["resend_api_key"]}'}, timeout=15)
+            if resp.status_code >= 300:
+                return jsonify({'ok': False, 'erro': f'Erro Resend: {resp.status_code} — {(resp.text or "")[:300]}'}), 500
+            data = resp.json() or {}
+            dominios = [d.get('name') for d in (data.get('data') or [])]
+            verificados = [d.get('name') for d in (data.get('data') or []) if d.get('status') == 'verified']
+            return jsonify({'ok': True,
+                'emails_verificados': verificados,
+                'dominios': dominios,
+                'quota_diaria': 100,
+                'enviados_hoje': 0,
+                'taxa_por_segundo': 0,
+                'provedor': 'Resend',
+                'conta': cfg['sender_email'] or ''})
+        except Exception as e:
+            return jsonify({'ok': False, 'erro': f'Resend não configurado: {str(e)}'}), 500
+
+    if not cfg['brevo_api_key']:
+        return jsonify({'ok': False, 'erro': 'Brevo selecionado mas sem chave de API. Configure em Configurações.'}), 500
     try:
         configuration = sib_api_v3_sdk.Configuration()
-        configuration.api_key['api-key'] = BREVO_API_KEY
+        configuration.api_key['api-key'] = cfg['brevo_api_key']
         account_api = sib_api_v3_sdk.AccountApi(sib_api_v3_sdk.ApiClient(configuration))
         account = account_api.get_account()
         plan = account.plan[0] if account.plan else None
@@ -3655,8 +3784,64 @@ def configuracoes():
     minha_conta = conn.execute(
         'SELECT deletion_status, deletion_scheduled_at FROM users WHERE id=%s', (_uid(),)).fetchone()
     conn.close()
+    send_cfg = _get_send_config()
     return render_template('configuracoes.html', signature=sig, email_accounts=email_accounts,
-                            minha_conta=minha_conta)
+                            minha_conta=minha_conta, send_cfg=send_cfg,
+                            send_brevo_set=bool(send_cfg['brevo_api_key']),
+                            send_resend_set=bool(send_cfg['resend_api_key']))
+
+@app.route('/configuracoes/provedor-email/salvar', methods=['POST'])
+@admin_required
+def salvar_provedor_email():
+    provider = request.form.get('provider', '').strip()
+    if provider not in ('brevo', 'resend'):
+        flash('Provedor inválido.', 'danger')
+        return redirect(url_for('configuracoes'))
+    brevo_key = request.form.get('brevo_api_key', '').strip()
+    resend_key = request.form.get('resend_api_key', '').strip()
+    sender_email = request.form.get('sender_email', '').strip()
+    sender_name = request.form.get('sender_name', '').strip()
+    if sender_email and ('@' not in sender_email or '.' not in sender_email.split('@')[-1]):
+        flash('Email remetente inválido.', 'danger')
+        return redirect(url_for('configuracoes'))
+    _save_send_config(provider, brevo_api_key=brevo_key or None, resend_api_key=resend_key or None,
+                       sender_email=sender_email, sender_name=sender_name)
+    flash(f'Provedor de envio atualizado para {"Resend" if provider == "resend" else "Brevo"}!', 'success')
+    return redirect(url_for('configuracoes'))
+
+@app.route('/configuracoes/provedor-email/testar', methods=['POST'])
+@admin_required
+def testar_provedor_email():
+    data = request.get_json() or {}
+    provider = data.get('provider', '').strip()
+    # Usa a chave digitada agora no formulário; se o campo ficou em branco
+    # (usuária não re-digitou), cai pra chave já salva no banco — mesmo
+    # padrão de "deixe em branco pra manter" do resto da página.
+    cfg = _get_send_config()
+    api_key = (data.get('api_key') or '').strip() or (cfg['resend_api_key'] if provider == 'resend' else cfg['brevo_api_key'])
+    if not api_key:
+        return jsonify({'ok': False, 'erro': 'Informe a chave de API.'})
+    try:
+        if provider == 'resend':
+            resp = http_requests.get('https://api.resend.com/domains',
+                                      headers={'Authorization': f'Bearer {api_key}'}, timeout=15)
+            if resp.status_code >= 300:
+                return jsonify({'ok': False, 'erro': f'Resend: {resp.status_code} — {(resp.text or "")[:300]}'})
+            data_resp = resp.json() or {}
+            dominios = [d.get('name') for d in (data_resp.get('data') or [])]
+            return jsonify({'ok': True, 'dominios': dominios})
+        elif provider == 'brevo':
+            configuration = sib_api_v3_sdk.Configuration()
+            configuration.api_key['api-key'] = api_key
+            account_api = sib_api_v3_sdk.AccountApi(sib_api_v3_sdk.ApiClient(configuration))
+            account = account_api.get_account()
+            return jsonify({'ok': True, 'conta': account.email})
+        else:
+            return jsonify({'ok': False, 'erro': 'Provedor inválido.'})
+    except ApiException as e:
+        return jsonify({'ok': False, 'erro': f'Brevo: {e.status} — {e.reason}'})
+    except Exception as e:
+        return jsonify({'ok': False, 'erro': str(e)})
 
 @app.route('/configuracoes/assinatura', methods=['POST'])
 def salvar_assinatura():
@@ -4258,38 +4443,18 @@ def email_enviar():
         return redirect(url_for('email_compor'))
 
     try:
-        if BREVO_API_KEY:
-            # HTTP direto pra API Brevo — SDK antigo não expõe todos os campos
-            # de attachment/headers corretamente. Aqui montamos o JSON EXATO.
-            payload = {
-                'to': [{'email': addr.strip()} for addr in to.split(',') if addr.strip()],
-                'sender': {'email': acc['email'], 'name': get_sender_name(_uid())},
-                'subject': subject,
-                'htmlContent': body_html,
-            }
-            if cc:
-                payload['cc'] = [{'email': addr.strip()} for addr in cc.split(',') if addr.strip()]
-            if bcc:
-                payload['bcc'] = [{'email': addr.strip()} for addr in bcc.split(',') if addr.strip()]
-            if reply_to_msg_id:
-                payload['headers'] = {'In-Reply-To': reply_to_msg_id}
-            if prepared_atts:
-                payload['attachment'] = [
-                    {'name': a['name'], 'content': a['content_b64']} for a in prepared_atts
-                ]
-            resp = http_requests.post(
-                'https://api.brevo.com/v3/smtp/email',
-                headers={
-                    'accept': 'application/json',
-                    'content-type': 'application/json',
-                    'api-key': BREVO_API_KEY,
-                },
-                json=payload,
-                timeout=60,
+        _cfg = _get_send_config()
+        if _cfg['brevo_api_key'] or _cfg['resend_api_key']:
+            _send_via_active_provider(
+                to_list=[{'email': addr.strip()} for addr in to.split(',') if addr.strip()],
+                subject=subject,
+                html_body=body_html,
+                sender_email=acc['email'],
+                sender_name=get_sender_name(_uid()),
+                cc=cc, bcc=bcc,
+                headers={'In-Reply-To': reply_to_msg_id} if reply_to_msg_id else None,
+                attachments=prepared_atts if prepared_atts else None,
             )
-            if resp.status_code >= 300:
-                snippet = (resp.text or '')[:500]
-                raise RuntimeError(f'Brevo {resp.status_code}: {snippet}')
         else:
             ec.send_email(acc['smtp_server'], acc['smtp_port'], acc['email'], _acc_password(acc),
                           to, subject, body_html, cc=cc, bcc=bcc,
@@ -5304,8 +5469,9 @@ def enviar_teste_cadencia(seq_id):
     if not test_email:
         flash('Informe o email de destino do teste.', 'danger')
         return redirect(url_for('cadencia_detalhe', seq_id=seq_id))
-    if not BREVO_API_KEY:
-        flash('BREVO_API_KEY não configurada.', 'danger')
+    _cfg = _get_send_config()
+    if not (_cfg['brevo_api_key'] or _cfg['resend_api_key']):
+        flash('Nenhum provedor de email configurado. Configure em Configurações.', 'danger')
         return redirect(url_for('cadencia_detalhe', seq_id=seq_id))
     try:
         send_email_brevo(seq['sender_email'], test_email, test_name, step['subject'], step['body_html'],
@@ -6246,9 +6412,10 @@ def enviar_email_contato(email):
         conn.close()
         flash('Assunto e corpo são obrigatórios.', 'danger')
         return redirect(url_for('contato_perfil', email=email))
-    if not BREVO_API_KEY:
+    _cfg = _get_send_config()
+    if not (_cfg['brevo_api_key'] or _cfg['resend_api_key']):
         conn.close()
-        flash('BREVO_API_KEY não configurada — não é possível enviar.', 'danger')
+        flash('Nenhum provedor de email configurado — não é possível enviar. Configure em Configurações.', 'danger')
         return redirect(url_for('contato_perfil', email=email))
     try:
         send_email_brevo(sender, email, contact['name'] or '', subject, body_html,
@@ -8481,6 +8648,10 @@ def verificar_dominio():
     if not dominio or '.' not in dominio:
         return jsonify({'erro': 'Domínio inválido.'}), 400
 
+    _cfg = _get_send_config()
+    _provedor_nome = 'Resend' if _cfg['provider'] == 'resend' else 'Brevo'
+    _spf_include = 'spf.resend.com' if _cfg['provider'] == 'resend' else 'sendinblue.com'
+
     resultados = {}
     try:
         r = subprocess.run(['dig', '+short', 'TXT', dominio], capture_output=True, text=True, timeout=10)
@@ -8489,20 +8660,21 @@ def verificar_dominio():
         resultados['spf'] = {
             'ok': spf_found,
             'registro': txts if spf_found else None,
-            'instrucao': None if spf_found else f'Adicione um registro TXT no DNS de {dominio}: v=spf1 include:sendinblue.com ~all'
+            'instrucao': None if spf_found else f'Adicione um registro TXT no DNS de {dominio}: v=spf1 include:{_spf_include} ~all'
         }
     except Exception:
         resultados['spf'] = {'ok': False, 'registro': None, 'instrucao': 'Não foi possível verificar SPF.'}
 
     try:
-        r = subprocess.run(['dig', '+short', 'TXT', f'mail._domainkey.{dominio}'], capture_output=True, text=True, timeout=10)
-        dkim_found = 'DKIM1' in r.stdout or 'v=DKIM1' in r.stdout
-        if not dkim_found:
-            r2 = subprocess.run(['dig', '+short', 'TXT', f'brevo._domainkey.{dominio}'], capture_output=True, text=True, timeout=10)
-            dkim_found = 'DKIM1' in r2.stdout or 'v=DKIM1' in r2.stdout
+        dkim_found = False
+        for selector in ('resend._domainkey', 'mail._domainkey', 'brevo._domainkey'):
+            r = subprocess.run(['dig', '+short', 'TXT', f'{selector}.{dominio}'], capture_output=True, text=True, timeout=10)
+            if 'DKIM1' in r.stdout or 'v=DKIM1' in r.stdout:
+                dkim_found = True
+                break
         resultados['dkim'] = {
             'ok': dkim_found,
-            'instrucao': None if dkim_found else f'Configure o DKIM no painel da Brevo e adicione o registro CNAME/TXT no DNS de {dominio}.'
+            'instrucao': None if dkim_found else f'Configure o DKIM no painel do {_provedor_nome} e adicione o registro CNAME/TXT no DNS de {dominio}.'
         }
     except Exception:
         resultados['dkim'] = {'ok': False, 'instrucao': 'Não foi possível verificar DKIM.'}
@@ -8644,7 +8816,10 @@ def notificar_tarefas_agendadas():
        Marca timestamps ANTES de tentar enviar para evitar duplicidade em caso
        de crash — se o envio falhar, a próxima execução do worker vai reprocessar
        tarefas cujo notified_at foi limpo manualmente."""
-    if not BREVO_API_KEY or not TASK_NOTIFY_TO:
+    if not TASK_NOTIFY_TO:
+        return
+    _cfg = _get_send_config()
+    if not (_cfg['brevo_api_key'] or _cfg['resend_api_key']):
         return
     try:
         conn = get_db()
@@ -8701,7 +8876,7 @@ def notificar_tarefas_agendadas():
 
 
 def _enviar_email_tarefa(row, kind='hoje'):
-    if not BREVO_API_KEY or not TASK_NOTIFY_TO:
+    if not TASK_NOTIFY_TO:
         return
     label = TASK_TYPES_MAP.get(row['task_type'], row['task_type'])
     contact_name = row['contact_name'] or row['contact_email']
@@ -8733,15 +8908,7 @@ def _enviar_email_tarefa(row, kind='hoje'):
       <p style="color:#999;font-size:12px">ConvertMail — notificação automática de CRM</p>
     </div>
     '''
-    configuration = sib_api_v3_sdk.Configuration()
-    configuration.api_key['api-key'] = BREVO_API_KEY
-    api = sib_api_v3_sdk.TransactionalEmailsApi(sib_api_v3_sdk.ApiClient(configuration))
-    email_obj = sib_api_v3_sdk.SendSmtpEmail(
-        to=[{'email': TASK_NOTIFY_TO}],
-        sender={'email': ADMIN_EMAIL, 'name': 'ConvertMail CRM'},
-        subject=subject,
-        html_content=body)
-    api.send_transac_email(email_obj)
+    _send_system_email(TASK_NOTIFY_TO, '', subject, body, sender_email=ADMIN_EMAIL, sender_name='ConvertMail CRM')
 
 
 def _enviar_email_lead_quente(tipo, contact_email, score, contexto):
@@ -8749,7 +8916,7 @@ def _enviar_email_lead_quente(tipo, contact_email, score, contexto):
     clica em um email. Sem isso, o aviso só existia como um sininho dentro do
     app, que só atualiza quando a página é recarregada — não é um "alerta
     instantâneo" de verdade se a usuária não estiver com a aba aberta."""
-    if not BREVO_API_KEY or not TASK_NOTIFY_TO:
+    if not TASK_NOTIFY_TO:
         return
     acao = 'abriu' if tipo == 'abertura_quente' else 'clicou em um link de'
     subject = f'🔥 Lead quente {acao} seu email — {contact_email}'
@@ -8767,15 +8934,7 @@ def _enviar_email_lead_quente(tipo, contact_email, score, contexto):
       <p style="color:#999;font-size:12px">ConvertMail — notificação automática de CRM</p>
     </div>
     '''
-    configuration = sib_api_v3_sdk.Configuration()
-    configuration.api_key['api-key'] = BREVO_API_KEY
-    api = sib_api_v3_sdk.TransactionalEmailsApi(sib_api_v3_sdk.ApiClient(configuration))
-    email_obj = sib_api_v3_sdk.SendSmtpEmail(
-        to=[{'email': TASK_NOTIFY_TO}],
-        sender={'email': ADMIN_EMAIL, 'name': 'ConvertMail CRM'},
-        subject=subject,
-        html_content=body)
-    api.send_transac_email(email_obj)
+    _send_system_email(TASK_NOTIFY_TO, '', subject, body, sender_email=ADMIN_EMAIL, sender_name='ConvertMail CRM')
 
 
 def processar_exclusoes_agendadas():
@@ -8821,10 +8980,17 @@ def health():
     if _db_ready and (_scheduler is None or not _scheduler.running):
         _start_scheduler()
     scheduler_running = _scheduler is not None and _scheduler.running
+    try:
+        _health_cfg = _get_send_config() if _db_ready else None
+    except Exception:
+        _health_cfg = None
+    send_provider_set = bool(_health_cfg and (_health_cfg['brevo_api_key'] or _health_cfg['resend_api_key'])) \
+        or bool(BREVO_API_KEY or RESEND_API_KEY)
     return jsonify({
         'status': 'ok' if _db_ready else 'error',
         'db_url_set': bool(DATABASE_URL),
         'brevo_set': bool(BREVO_API_KEY),
+        'send_provider_set': send_provider_set,
         'anthropic_set': bool(os.environ.get('ANTHROPIC_API_KEY', '')) and ANTHROPIC_OK,
         'unsplash_set': bool(UNSPLASH_ACCESS_KEY),
         'app_url': APP_URL,

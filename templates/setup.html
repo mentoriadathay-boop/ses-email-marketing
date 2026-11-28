@@ -28,11 +28,13 @@
       </div>
 
       <div class="mb-4">
-        <div class="d-flex align-items-center p-3 rounded border {% if brevo_set %}border-success bg-success bg-opacity-10{% else %}border-warning bg-warning bg-opacity-10{% endif %}">
-          <i class="bi {% if brevo_set %}bi-check-circle-fill text-success{% else %}bi-exclamation-circle-fill text-warning{% endif %} me-3 fs-5"></i>
+        <div class="d-flex align-items-center p-3 rounded border {% if brevo_set or resend_set %}border-success bg-success bg-opacity-10{% else %}border-warning bg-warning bg-opacity-10{% endif %}">
+          <i class="bi {% if brevo_set or resend_set %}bi-check-circle-fill text-success{% else %}bi-exclamation-circle-fill text-warning{% endif %} me-3 fs-5"></i>
           <div>
-            <div class="fw-semibold">BREVO_API_KEY</div>
-            <div class="small text-muted">{% if brevo_set %}Configurada ✓{% else %}Não configurada — necessária para enviar emails{% endif %}</div>
+            <div class="fw-semibold">Provedor de envio (BREVO_API_KEY ou RESEND_API_KEY)</div>
+            <div class="small text-muted">
+              {% if brevo_set or resend_set %}Configurado ✓ ({{ 'Resend' if resend_set else 'Brevo' }}){% else %}Nenhum configurado — necessário para enviar emails. Assim que o banco subir, dá pra configurar direto em Configurações, sem mexer no Railway.{% endif %}
+            </div>
           </div>
         </div>
       </div>

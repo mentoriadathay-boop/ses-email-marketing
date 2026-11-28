@@ -1,9 +1,20 @@
 {% extends "base.html" %}
 {% block content %}
+<style>
+  .provider-option-card {
+    display: block; position: relative; cursor: pointer;
+    border: 2px solid #e5e7eb; border-radius: 12px; padding: 16px 18px;
+    transition: border-color .15s, background .15s; height: 100%;
+  }
+  .provider-option-card input[type=radio] { position: absolute; top: 14px; left: 14px; margin: 0; }
+  .provider-option-card .po-body { padding-left: 24px; }
+  .provider-option-card.active { border-color: #fd7e14; background: rgba(253,126,20,0.06); }
+  .provider-option-card:hover { border-color: #fdb272; }
+</style>
 <div class="d-flex align-items-center mb-4">
   <div>
     <h4 class="fw-bold mb-0">Configuracoes</h4>
-    <small class="text-muted">AWS SES, assinatura e guia de setup</small>
+    <small class="text-muted">Provedor de envio, assinatura e contas de email</small>
   </div>
 </div>
 
@@ -250,35 +261,126 @@ function _submitExclusaoConta(actionUrl) {
   </div>
 </div>
 
+<!-- Provedor de Envio de Email (Brevo ou Resend) -->
+<div class="card mb-4">
+  <div class="card-body">
+    <h6 class="fw-semibold mb-1"><i class="bi bi-send-check me-2 text-primary"></i>Provedor de Envio de Email</h6>
+    <p class="text-muted small mb-3">Escolha o serviço que envia suas campanhas e cadências. Você pode deixar os dois configurados e trocar quando quiser.</p>
+
+    <form method="POST" action="{{ url_for('salvar_provedor_email') }}" id="formProvedorEmail">
+      <div class="row g-3 mb-3">
+        <div class="col-md-6">
+          <label class="provider-option-card {{ 'active' if send_cfg.provider == 'brevo' else '' }}" id="cardBrevo">
+            <input type="radio" name="provider" value="brevo" {{ 'checked' if send_cfg.provider == 'brevo' else '' }} onchange="onProviderChange()">
+            <div class="po-body d-flex justify-content-between align-items-center">
+              <div>
+                <div class="fw-semibold">Brevo {% if send_cfg.provider == 'brevo' %}<span class="badge bg-success ms-1">Em uso</span>{% endif %}</div>
+                <div class="small text-muted">plano gratuito</div>
+              </div>
+              <div class="text-end">
+                <div class="fw-bold text-warning">300 emails/dia</div>
+                <div class="small text-muted">≈ 9.000 emails/mês grátis</div>
+              </div>
+            </div>
+          </label>
+        </div>
+        <div class="col-md-6">
+          <label class="provider-option-card {{ 'active' if send_cfg.provider == 'resend' else '' }}" id="cardResend">
+            <input type="radio" name="provider" value="resend" {{ 'checked' if send_cfg.provider == 'resend' else '' }} onchange="onProviderChange()">
+            <div class="po-body d-flex justify-content-between align-items-center">
+              <div>
+                <div class="fw-semibold">Resend {% if send_cfg.provider == 'resend' %}<span class="badge bg-success ms-1">Em uso</span>{% endif %}</div>
+                <div class="small text-muted">plano gratuito</div>
+              </div>
+              <div class="text-end">
+                <div class="fw-bold text-warning">3.000 emails/mês</div>
+                <div class="small text-muted">limite de 100 emails/dia</div>
+              </div>
+            </div>
+          </label>
+        </div>
+      </div>
+
+      <div id="configBrevo" class="border rounded p-3 mb-3 {{ 'd-none' if send_cfg.provider != 'brevo' else '' }}">
+        <button type="button" class="btn btn-link btn-sm p-0 mb-2 text-decoration-none" onclick="toggleInstr('instrBrevo', this)">
+          <i class="bi bi-chevron-up me-1"></i>Como configurar o Brevo
+        </button>
+        <div id="instrBrevo" class="small text-muted mb-3 bg-light rounded p-3">
+          <ol class="mb-0 ps-3">
+            <li>Crie uma conta gratuita em <a href="https://www.brevo.com" target="_blank">brevo.com</a></li>
+            <li>Vá em <strong>Settings → Senders, Domains &amp; Dedicated IPs</strong> e adicione/autentique seu domínio</li>
+            <li>Vá em <strong>SMTP &amp; API → API Keys → Generate a new API key</strong> e copie a chave</li>
+            <li>Cole a chave aqui embaixo, informe um email do domínio autenticado e o nome do remetente</li>
+            <li>Clique em "Testar Conexão" e depois em "Salvar Configurações"</li>
+          </ol>
+        </div>
+        <label class="form-label small fw-semibold">Chave API do Brevo</label>
+        <div class="input-group input-group-sm mb-1">
+          <input type="password" name="brevo_api_key" class="form-control"
+                 placeholder="{{ 'Chave salva — deixe em branco para manter' if send_brevo_set else 'xkeysib-...' }}">
+          <button type="button" class="btn btn-outline-secondary" onclick="togglePw(this)"><i class="bi bi-eye"></i></button>
+        </div>
+        <div class="form-text">Encontre em Brevo → SMTP &amp; API → API Keys</div>
+      </div>
+
+      <div id="configResend" class="border rounded p-3 mb-3 {{ 'd-none' if send_cfg.provider != 'resend' else '' }}">
+        <button type="button" class="btn btn-link btn-sm p-0 mb-2 text-decoration-none" onclick="toggleInstr('instrResend', this)">
+          <i class="bi bi-chevron-up me-1"></i>Como configurar o Resend
+        </button>
+        <div id="instrResend" class="small text-muted mb-3 bg-light rounded p-3">
+          <div class="badge bg-warning text-dark mb-2">Plano grátis: 3.000 emails/mês — até 100 emails/dia</div>
+          <ol class="mb-0 ps-3">
+            <li>Crie uma conta gratuita em <a href="https://resend.com" target="_blank">resend.com</a></li>
+            <li>Vá em <strong>Domains → Add Domain</strong> e adicione o domínio de onde os emails vão sair</li>
+            <li>Adicione os registros DNS (SPF, DKIM) mostrados pela Resend no seu provedor de domínio</li>
+            <li>Aguarde a verificação do domínio (pode levar minutos até 24h)</li>
+            <li>Vá em <strong>API Keys → Create API Key</strong> e copie a chave gerada (começa com <code>re_</code>...)</li>
+            <li>Cole a chave aqui embaixo, informe um email do domínio verificado e o nome do remetente</li>
+            <li>Clique em "Testar Conexão" e depois em "Salvar Configurações"</li>
+          </ol>
+        </div>
+        <label class="form-label small fw-semibold">Chave API do Resend</label>
+        <div class="input-group input-group-sm mb-1">
+          <input type="password" name="resend_api_key" class="form-control"
+                 placeholder="{{ 'Chave salva — deixe em branco para manter' if send_resend_set else 're_...' }}">
+          <button type="button" class="btn btn-outline-secondary" onclick="togglePw(this)"><i class="bi bi-eye"></i></button>
+        </div>
+        <div class="form-text">Encontre em resend.com → API Keys</div>
+      </div>
+
+      <div class="row g-3 mb-3">
+        <div class="col-md-6">
+          <label class="form-label small fw-semibold">Email remetente verificado</label>
+          <input type="email" name="sender_email" class="form-control form-control-sm"
+                 value="{{ send_cfg.sender_email }}" placeholder="noreply@seudominio.com.br">
+          <div class="form-text">Deve ser um remetente verificado no provedor escolhido. Seus leads verão este email como remetente.</div>
+        </div>
+        <div class="col-md-6">
+          <label class="form-label small fw-semibold">Nome do remetente</label>
+          <input type="text" name="sender_name" class="form-control form-control-sm"
+                 value="{{ send_cfg.sender_name }}" placeholder="Sua Empresa">
+        </div>
+      </div>
+
+      <div class="d-flex gap-2">
+        <button type="submit" class="btn btn-primary btn-sm"><i class="bi bi-check-lg me-1"></i>Salvar Configurações</button>
+        <button type="button" class="btn btn-outline-secondary btn-sm" onclick="testarProvedor()"><i class="bi bi-plug me-1"></i>Testar Conexão</button>
+      </div>
+      <div id="testeProvedorResult" class="mt-2"></div>
+    </form>
+  </div>
+</div>
+
 <div class="row g-4">
   <div class="col-lg-6">
-    <!-- Status SES -->
+    <!-- Status do provedor ativo -->
     <div class="card mb-4">
       <div class="card-body">
-        <h6 class="fw-semibold mb-3"><i class="bi bi-cloud-check me-2 text-primary"></i>Status Amazon SES</h6>
+        <h6 class="fw-semibold mb-3"><i class="bi bi-cloud-check me-2 text-primary"></i>Status do Provedor de Envio</h6>
         <div id="ses-info" class="text-muted small">Verificando...</div>
         <button class="btn btn-sm btn-outline-primary mt-3" onclick="verificarSES()">
           <i class="bi bi-arrow-clockwise me-1"></i> Verificar Conexao
         </button>
-      </div>
-    </div>
-
-    <!-- Verificar dominio -->
-    <div class="card mb-4">
-      <div class="card-body">
-        <h6 class="fw-semibold mb-3"><i class="bi bi-globe me-2 text-primary"></i>Verificar Dominio no SES</h6>
-        <p class="text-muted small mb-3">
-          Para enviar e-mails com <code>@asamarketingevendas.com.br</code>, o dominio precisa ser verificado.
-          Execute os comandos abaixo no terminal.
-        </p>
-        <div class="bg-dark text-light rounded p-3 small font-monospace mb-2">
-          <div class="text-warning mb-1"># 1. Verificar o dominio</div>
-          aws ses verify-domain-identity --domain asamarketingevendas.com.br --region sa-east-1<br><br>
-          <div class="text-warning mb-1"># 2. Verificar email especifico (alternativa)</div>
-          aws ses verify-email-identity --email-address contato@asamarketingevendas.com.br --region sa-east-1<br><br>
-          <div class="text-warning mb-1"># 3. Ver status das identidades</div>
-          aws ses list-identities --region sa-east-1
-        </div>
       </div>
     </div>
   </div>
@@ -289,7 +391,7 @@ function _submitExclusaoConta(actionUrl) {
       <div class="card-body">
         <h6 class="fw-semibold mb-3"><i class="bi bi-shield-check me-2 text-primary"></i>Registros DNS Necessarios</h6>
         <p class="text-muted small mb-3">
-          Adicione esses registros no painel DNS do seu dominio (Registro.br, Cloudflare, etc.):
+          Adicione esses registros no painel DNS do seu dominio (Registro.br, Cloudflare, etc.) — os valores exatos (principalmente DKIM) ficam disponíveis no painel do provedor escolhido acima, na tela de verificação de domínio.
         </p>
 
         <div class="mb-3">
@@ -297,19 +399,10 @@ function _submitExclusaoConta(actionUrl) {
           <div class="bg-light rounded p-2 small font-monospace">
             Tipo: TXT<br>
             Nome: @<br>
-            Valor: v=spf1 include:amazonses.com ~all
+            Valor: v=spf1 include:spf.resend.com ~all <span class="text-muted">(Resend)</span><br>
+            ou: v=spf1 include:sendinblue.com ~all <span class="text-muted">(Brevo)</span>
           </div>
-        </div>
-
-        <div class="mb-3">
-          <span class="badge bg-success mb-1">DKIM</span>
-          <div class="bg-light rounded p-2 small font-monospace">
-            Execute para obter as chaves DKIM:<br>
-            <span class="text-primary">aws ses get-identity-dkim-attributes<br>
-            --identities asamarketingevendas.com.br<br>
-            --region sa-east-1</span>
-          </div>
-          <div class="form-text">Adicione os 3 registros CNAME que o comando retornar.</div>
+          <div class="form-text">Combine os dois com um único <code>include</code> extra se usar os dois provedores ao mesmo tempo.</div>
         </div>
 
         <div class="mb-2">
@@ -317,61 +410,9 @@ function _submitExclusaoConta(actionUrl) {
           <div class="bg-light rounded p-2 small font-monospace">
             Tipo: TXT<br>
             Nome: _dmarc<br>
-            Valor: v=DMARC1; p=none; rua=mailto:dmarc@asamarketingevendas.com.br
+            Valor: v=DMARC1; p=none; rua=mailto:dmarc@seudominio.com.br
           </div>
         </div>
-      </div>
-    </div>
-
-    <!-- Sair do Sandbox -->
-    <div class="card mb-4">
-      <div class="card-body">
-        <h6 class="fw-semibold mb-3"><i class="bi bi-arrow-up-circle me-2 text-success"></i>Sair do Sandbox do SES</h6>
-        <p class="text-muted small mb-3">
-          No Sandbox voce so pode enviar para e-mails verificados. Para enviar em producao:
-        </p>
-        <ol class="small text-muted ps-3">
-          <li class="mb-1">Acesse o <strong>Console AWS</strong> → <strong>Amazon SES</strong></li>
-          <li class="mb-1">Clique em <strong>"Request production access"</strong></li>
-          <li class="mb-1">Preencha: tipo de uso = <em>Marketing</em></li>
-          <li class="mb-1">Descreva: envio de campanhas de email marketing</li>
-          <li class="mb-1">Website: asamarketingevendas.com.br</li>
-          <li>Aguarde aprovacao (geralmente 24h)</li>
-        </ol>
-        <a href="https://console.aws.amazon.com/ses/home?region=sa-east-1#/account" target="_blank"
-           class="btn btn-sm btn-success">
-          <i class="bi bi-box-arrow-up-right me-1"></i> Abrir Console SES
-        </a>
-      </div>
-    </div>
-
-    <!-- Alerta de faturamento -->
-    <div class="card">
-      <div class="card-body">
-        <h6 class="fw-semibold mb-3"><i class="bi bi-bell me-2 text-warning"></i>Alerta de Faturamento AWS</h6>
-        <p class="text-muted small mb-3">Configure um alerta para ser avisado sobre qualquer cobranca:</p>
-        <div class="bg-dark text-light rounded p-3 small font-monospace mb-2">
-          <div class="text-warning mb-1"># Criar SNS topic para alertas</div>
-          aws sns create-topic --name alerta-faturamento --region us-east-1<br><br>
-          <div class="text-warning mb-1"># Subscrever seu e-mail (substitua ARN e email)</div>
-          aws sns subscribe --topic-arn SEU_ARN_AQUI \<br>
-          &nbsp;&nbsp;--protocol email \<br>
-          &nbsp;&nbsp;--notification-endpoint contato@asamarketingevendas.com.br<br><br>
-          <div class="text-warning mb-1"># Criar alarme de billing (qualquer valor > $0.01)</div>
-          aws cloudwatch put-metric-alarm \<br>
-          &nbsp;&nbsp;--alarm-name "aws-custo-qualquer" \<br>
-          &nbsp;&nbsp;--metric-name EstimatedCharges \<br>
-          &nbsp;&nbsp;--namespace AWS/Billing \<br>
-          &nbsp;&nbsp;--statistic Maximum \<br>
-          &nbsp;&nbsp;--period 86400 \<br>
-          &nbsp;&nbsp;--threshold 0.01 \<br>
-          &nbsp;&nbsp;--comparison-operator GreaterThanThreshold \<br>
-          &nbsp;&nbsp;--dimensions Name=Currency,Value=USD \<br>
-          &nbsp;&nbsp;--evaluation-periods 1 \<br>
-          &nbsp;&nbsp;--alarm-actions SEU_ARN_AQUI \<br>
-          &nbsp;&nbsp;--region us-east-1
-        </div>
-        <div class="form-text">Billing Alarms so funcionam na regiao us-east-1.</div>
       </div>
     </div>
   </div>
@@ -387,21 +428,59 @@ function verificarSES() {
     .then(data => {
       if (data.ok) {
         document.getElementById('ses-info').innerHTML = `
-          <div class="text-success fw-semibold mb-2">✓ Amazon SES conectado (sa-east-1)</div>
-          <div>Quota diaria: <strong>${data.quota_diaria.toLocaleString()} e-mails</strong></div>
-          <div>Enviados hoje: <strong>${data.enviados_hoje}</strong></div>
-          <div>Taxa maxima: <strong>${data.taxa_por_segundo}/s</strong></div>
-          <div class="mt-2">Dominios verificados: <strong>${data.dominios.join(', ') || 'nenhum'}</strong></div>
-          <div>E-mails verificados: <strong>${data.emails_verificados.join(', ') || 'nenhum'}</strong></div>
+          <div class="text-success fw-semibold mb-2">✓ ${data.provedor} conectado</div>
+          <div class="mt-2">Dominios verificados: <strong>${(data.dominios || []).join(', ') || 'nenhum'}</strong></div>
+          <div>Conta: <strong>${data.conta || data.emails_verificados.join(', ') || '-'}</strong></div>
         `;
       } else {
         document.getElementById('ses-info').innerHTML =
           `<div class="text-danger">Erro: ${data.erro}</div>
-           <div class="text-muted mt-2">Execute <code>aws configure</code> no terminal para configurar suas credenciais.</div>`;
+           <div class="text-muted mt-2">Confira a chave de API em "Provedor de Envio de Email" acima.</div>`;
       }
     });
 }
 verificarSES();
+
+// Provedor de envio (Brevo / Resend)
+function onProviderChange() {
+  const provider = document.querySelector('input[name=provider]:checked').value;
+  document.getElementById('configBrevo').classList.toggle('d-none', provider !== 'brevo');
+  document.getElementById('configResend').classList.toggle('d-none', provider !== 'resend');
+  document.getElementById('cardBrevo').classList.toggle('active', provider === 'brevo');
+  document.getElementById('cardResend').classList.toggle('active', provider === 'resend');
+}
+function toggleInstr(id, btn) {
+  const el = document.getElementById(id);
+  el.classList.toggle('d-none');
+  const icon = btn.querySelector('i');
+  icon.className = el.classList.contains('d-none') ? 'bi bi-chevron-down me-1' : 'bi bi-chevron-up me-1';
+}
+function togglePw(btn) {
+  const input = btn.previousElementSibling;
+  const icon = btn.querySelector('i');
+  if (input.type === 'password') { input.type = 'text'; icon.className = 'bi bi-eye-slash'; }
+  else { input.type = 'password'; icon.className = 'bi bi-eye'; }
+}
+function testarProvedor() {
+  const provider = document.querySelector('input[name=provider]:checked').value;
+  const apiKey = document.querySelector(`[name=${provider}_api_key]`).value;
+  const el = document.getElementById('testeProvedorResult');
+  el.innerHTML = '<span class="text-muted small">Testando...</span>';
+  fetch('{{ url_for("testar_provedor_email") }}', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({provider: provider, api_key: apiKey})
+  }).then(r => r.json()).then(d => {
+    if (d.ok) {
+      const extra = d.conta ? ` Conta: ${d.conta}` : (d.dominios ? ` Domínios: ${d.dominios.join(', ') || 'nenhum'}` : '');
+      el.innerHTML = '<span class="text-success small"><i class="bi bi-check-circle me-1"></i>Conectado!' + extra + '</span>';
+    } else {
+      el.innerHTML = '<span class="text-danger small"><i class="bi bi-x-circle me-1"></i>Erro: ' + d.erro + '</span>';
+    }
+  }).catch(() => {
+    el.innerHTML = '<span class="text-danger small"><i class="bi bi-x-circle me-1"></i>Erro de conexão ao testar.</span>';
+  });
+}
 
 // Testar conexao email
 function testarConexao() {
