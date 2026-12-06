@@ -1934,12 +1934,24 @@ def send_email_brevo(sender, recipient_email, recipient_name, subject, body_html
     # "duas identidades" (negócios diferentes) usando o mesmo email.
     sender_final_name = (sender_name or '').strip() or get_sender_name()
 
+    # Cabeçalhos de descadastro (List-Unsubscribe + one-click, RFC 8058). Gmail/Yahoo
+    # exigem isso de quem envia em volume; sem eles a pessoa tende a marcar "spam".
+    # Só em campanhas/cadências com 1 destinatário (o link é por contato).
+    unsub_headers = None
+    if (campaign_id or sequence_id) and first_email_for_track and len(to_list) == 1:
+        _u = _unsub_url(first_email_for_track, seq_id=sequence_id, campaign_id=campaign_id)
+        unsub_headers = {
+            'List-Unsubscribe': f'<{_u}>',
+            'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+        }
+
     return _send_via_active_provider(
         to_list=to_list,
         subject=personalized_subject,
         html_body=personalized_body,
         sender_email=sender,
         sender_name=sender_final_name,
+        headers=unsub_headers,
     )
 
 # ── Prospecção / Extração de Leads ───────────────────────────────────────────
@@ -5202,7 +5214,9 @@ def track_click():
 @app.route('/descadastrar', methods=['GET', 'POST'])
 @limiter.limit('10 per minute')
 def descadastrar():
-    source = request.form if request.method == 'POST' else request.args
+    # One-click (RFC 8058): o provedor de email faz POST na URL do cabeçalho
+    # List-Unsubscribe, com os dados na query string e não no corpo.
+    source = request.form if (request.method == 'POST' and request.form.get('email')) else request.args
     email = source.get('email', '')
     seq_id = source.get('seq', type=int)
     campaign_id = source.get('campaign', type=int)
