@@ -1,0 +1,149 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4">
+  <div>
+    <h2 class="fw-bold"><i class="bi bi-envelope-arrow-down me-2"></i>Importação de Leads por Email</h2>
+    <p class="text-muted mb-0 small">Quando um email novo chegar na sua caixa de entrada batendo com uma regra, o lead vira contato no CRM automaticamente — sem precisar copiar e colar nada.</p>
+  </div>
+  {% if tem_conta_email %}
+  <button class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#modalRegra"><i class="bi bi-plus-lg me-1"></i>Nova Regra</button>
+  {% endif %}
+</div>
+
+{% if not tem_conta_email %}
+<div class="alert alert-warning">
+  <i class="bi bi-exclamation-triangle me-1"></i>
+  Você precisa configurar uma conta de email (IMAP) antes de criar regras de importação.
+  <a href="{{ url_for('configuracoes') }}" class="alert-link">Configure em Configurações</a>.
+</div>
+{% endif %}
+
+<div class="alert alert-info small">
+  <i class="bi bi-info-circle me-1"></i>
+  A plataforma confere a caixa de entrada a cada <strong>10 minutos</strong>, olha os emails ainda não lidos, e pra quem bater com uma regra abaixo, tenta extrair <strong>Nome</strong>, <strong>Email</strong> e <strong>WhatsApp/Telefone</strong> do corpo do email (funciona bem com emails de notificação que trazem esses dados numa tabelinha, como o de ferramentas de captura de lead).
+</div>
+
+{% if not regras %}
+<div class="card p-5 text-center">
+  <i class="bi bi-envelope-arrow-down text-muted" style="font-size:3rem"></i>
+  <h5 class="mt-3">Nenhuma regra criada</h5>
+  <p class="text-muted">Crie uma regra pra começar a importar leads automaticamente.</p>
+</div>
+{% else %}
+<div class="table-responsive">
+  <table class="table table-hover align-middle bg-white rounded">
+    <thead class="table-light">
+      <tr>
+        <th>Regra</th>
+        <th>Quando</th>
+        <th>Lista</th>
+        <th>Cadência</th>
+        <th class="text-center">Importados</th>
+        <th class="text-center">Status</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in regras %}
+      <tr>
+        <td class="fw-semibold">{{ r.name }}</td>
+        <td class="small">
+          {{ 'Remetente' if r.match_field == 'remetente' else 'Assunto' }} contém
+          <code>{{ r.match_value }}</code>
+        </td>
+        <td class="small">
+          {% set m = mailings|selectattr('id', 'equalto', r.mailing_id)|first %}
+          {{ m.name if m else '—' }}
+        </td>
+        <td class="small">
+          {% set s = sequences|selectattr('id', 'equalto', r.sequence_id)|first %}
+          {{ s.name if s else '—' }}
+        </td>
+        <td class="text-center">{{ r.total_importados }}</td>
+        <td class="text-center">
+          <form method="POST" action="{{ url_for('toggle_regra_lead_email', rule_id=r.id) }}" class="d-inline">
+            <button class="btn btn-sm {{ 'btn-success' if r.active else 'btn-outline-secondary' }}" type="submit">
+              {{ 'Ativa' if r.active else 'Pausada' }}
+            </button>
+          </form>
+        </td>
+        <td>
+          <form method="POST" action="{{ url_for('deletar_regra_lead_email', rule_id=r.id) }}" class="d-inline"
+                onsubmit="return confirm('Remover esta regra?')">
+            <button class="btn btn-sm btn-outline-danger"><i class="bi bi-trash"></i></button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+<!-- Modal nova regra -->
+<div class="modal fade" id="modalRegra" tabindex="-1">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <form method="POST" action="{{ url_for('salvar_regra_lead_email') }}">
+        <div class="modal-header">
+          <h5 class="modal-title"><i class="bi bi-envelope-arrow-down me-2"></i>Nova Regra de Importação</h5>
+          <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+        </div>
+        <div class="modal-body">
+          <div class="mb-3">
+            <label class="form-label small fw-semibold">Nome da regra</label>
+            <input type="text" name="name" class="form-control" required placeholder="Ex: Leads do Conteúdos Mágicos AI">
+          </div>
+          <div class="mb-3">
+            <label class="form-label small fw-semibold">Quando o email bater com</label>
+            <div class="d-flex gap-3 mb-2">
+              <div class="form-check">
+                <input class="form-check-input" type="radio" name="match_field" value="remetente" id="matchRemetente" checked>
+                <label class="form-check-label" for="matchRemetente">Remetente</label>
+              </div>
+              <div class="form-check">
+                <input class="form-check-input" type="radio" name="match_field" value="assunto" id="matchAssunto">
+                <label class="form-check-label" for="matchAssunto">Assunto</label>
+              </div>
+            </div>
+            <input type="text" name="match_value" class="form-control" required
+                   placeholder="Ex: noreply@tfasolucoesia.com.br (ou um trecho do assunto, ex: Novo lead)">
+            <div class="form-text">Basta o email conter esse texto — não precisa ser exato.</div>
+          </div>
+          <div class="mb-3">
+            <label class="form-label small fw-semibold">Adicionar à lista (opcional)</label>
+            <select name="mailing_id" class="form-select">
+              <option value="">Nenhuma — só cadastra no CRM</option>
+              {% for m in mailings %}<option value="{{ m.id }}">{{ m.name }}</option>{% endfor %}
+            </select>
+          </div>
+          <div class="mb-3">
+            <label class="form-label small fw-semibold">Inscrever em cadência (opcional)</label>
+            <select name="sequence_id" class="form-select">
+              <option value="">Nenhuma</option>
+              {% for s in sequences %}<option value="{{ s.id }}">{{ s.name }}</option>{% endfor %}
+            </select>
+          </div>
+          <div class="row g-2">
+            <div class="col-6">
+              <label class="form-label small fw-semibold">Tag (opcional)</label>
+              <input type="text" name="tag" class="form-control" placeholder="Ex: lead-email-auto">
+            </div>
+            <div class="col-6">
+              <label class="form-label small fw-semibold">Nicho (opcional)</label>
+              <select name="nicho" class="form-select">
+                <option value="">—</option>
+                {% for n in nichos %}<option value="{{ n.name }}">{{ n.name }}</option>{% endfor %}
+              </select>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancelar</button>
+          <button type="submit" class="btn btn-primary"><i class="bi bi-check-lg me-1"></i>Criar Regra</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endblock %}

@@ -149,6 +149,9 @@
       <a href="{{ url_for('formularios') }}" class="nav-link {% if request.endpoint == 'formularios' %}active{% endif %}">
         <i class="bi bi-window-plus"></i> Formulários
       </a>
+      <a href="{{ url_for('importar_leads_email') }}" class="nav-link {% if request.endpoint == 'importar_leads_email' %}active{% endif %}">
+        <i class="bi bi-envelope-arrow-down"></i> Importar Leads
+      </a>
       <a href="{{ url_for('lista_mailings') }}" class="nav-link {% if 'mailing' in request.endpoint %}active{% endif %}">
         <i class="bi bi-database"></i> Mailings
       </a>

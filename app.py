@@ -457,6 +457,20 @@ def init_db():
             data TEXT,
             UNIQUE(cached_email_id, att_index)
         )''',
+        '''CREATE TABLE IF NOT EXISTS lead_import_rules (
+            id SERIAL PRIMARY KEY,
+            user_id INTEGER,
+            name TEXT NOT NULL,
+            match_field TEXT NOT NULL DEFAULT 'remetente',
+            match_value TEXT NOT NULL,
+            mailing_id INTEGER,
+            sequence_id INTEGER,
+            tag TEXT DEFAULT '',
+            nicho TEXT DEFAULT '',
+            active BOOLEAN DEFAULT TRUE,
+            total_importados INTEGER DEFAULT 0,
+            created_at TIMESTAMP DEFAULT NOW()
+        )''',
         '''CREATE TABLE IF NOT EXISTS uploaded_images (
             id TEXT PRIMARY KEY,
             mime_type TEXT NOT NULL,
@@ -678,6 +692,7 @@ def init_db():
         "CREATE INDEX IF NOT EXISTS idx_campaigns_user_created ON campaigns(user_id, created_at DESC)",
         "CREATE INDEX IF NOT EXISTS idx_cached_emails_lookup ON cached_emails(account_email, folder, date_sent DESC)",
         "CREATE INDEX IF NOT EXISTS idx_cached_emails_user ON cached_emails(user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_lead_import_rules_active ON lead_import_rules(active) WHERE active=TRUE",
     ]:
         try:
             conn.execute(idx_sql)
@@ -4103,6 +4118,196 @@ def _cache_fetch_attachment(account_email, folder, uid, index):
     if not row or not row['data']:
         return None, None, None
     return row['filename'], row['content_type'], base64.b64decode(row['data'])
+
+# ── Importação automática de leads por email ────────────────────────────────
+# Para ferramentas externas (ex.: landing pages de terceiros) que avisam por
+# email quando alguém se cadastra, em vez do formulário embutido do próprio
+# ConvertMail. A usuária cadastra uma regra ("toda vez que chegar um email
+# cujo remetente/assunto bate com X, extrai os dados e cadastra no CRM").
+
+def _parse_lead_from_email_html(html_body, text_body=''):
+    """Extrai nome/email/whatsapp/origem de um email de notificação de lead.
+    Funciona com qualquer email cujo corpo tenha uma tabela simples de
+    rótulo -> valor (ex.: "Nome" | "Fulano", "Email" | "fulano@..."),
+    independente da ferramenta de origem."""
+    campos = {}
+    if BS4_OK and html_body:
+        try:
+            soup = BeautifulSoup(html_body, 'html.parser')
+            for row in soup.find_all('tr'):
+                cells = row.find_all(['td', 'th'])
+                if len(cells) >= 2:
+                    label = cells[0].get_text(strip=True).lower()
+                    value = cells[1].get_text(strip=True)
+                    if label and value:
+                        campos[label] = value
+        except Exception:
+            pass
+
+    def _buscar(chaves):
+        for k, v in campos.items():
+            for alvo in chaves:
+                if alvo in k:
+                    return v
+        return ''
+
+    email_found = _buscar(['e-mail', 'email'])
+    if not email_found or not EMAIL_RE.match(email_found):
+        m = EMAIL_RE.search(html_body or '') or EMAIL_RE.search(text_body or '')
+        email_found = m.group(0) if m else ''
+    return {
+        'email': email_found.strip().lower(),
+        'nome': _buscar(['nome']),
+        'whatsapp': _buscar(['whatsapp', 'telefone', 'celular', 'fone']),
+        'origem': _buscar(['como conheceu', 'origem', 'canal']),
+    }
+
+def _match_lead_rule(msg_hdr, rules):
+    for r in rules:
+        alvo = (msg_hdr['from_email'] if r['match_field'] == 'remetente' else msg_hdr['subject']) or ''
+        if r['match_value'] and r['match_value'].lower() in alvo.lower():
+            return r
+    return None
+
+def processar_importacao_leads_email():
+    """Roda periodicamente. Para cada usuária com alguma regra ativa, abre a
+    caixa de entrada configurada, olha as mensagens não lidas e, pra quem
+    bater com alguma regra, extrai os dados e cadastra no CRM (e,
+    opcionalmente, numa lista e/ou cadência)."""
+    try:
+        conn = get_db()
+    except Exception as e:
+        print(f"[lead-import] db indisponivel: {e}", flush=True)
+        return
+    try:
+        rules = conn.execute("SELECT * FROM lead_import_rules WHERE active=TRUE").fetchall()
+        if not rules:
+            return
+        by_user = {}
+        for r in rules:
+            by_user.setdefault(r['user_id'], []).append(r)
+
+        for uid, user_rules in by_user.items():
+            acc = conn.execute(
+                'SELECT * FROM email_accounts WHERE user_id=%s AND active=TRUE ORDER BY id LIMIT 1',
+                (uid,)).fetchone()
+            if not acc:
+                continue
+            try:
+                imap_conn = ec.imap_connect(acc['imap_server'], acc['imap_port'],
+                                             acc['email'], _acc_password(acc), acc['use_ssl'])
+            except Exception as e:
+                print(f"[lead-import] falha IMAP user {uid}: {e}", flush=True)
+                continue
+            try:
+                unseen = ec.fetch_unseen_headers(imap_conn, 'INBOX')
+                for msg_hdr in unseen:
+                    regra = _match_lead_rule(msg_hdr, user_rules)
+                    if not regra:
+                        continue
+                    try:
+                        full = ec.fetch_email(imap_conn, msg_hdr['uid'], 'INBOX')  # marca \Seen
+                        if not full:
+                            continue
+                        dados = _parse_lead_from_email_html(full.get('html_body'), full.get('text_body'))
+                        if not dados['email'] or not EMAIL_RE.match(dados['email']):
+                            continue
+                        upsert_contact(dados['email'], name=dados['nome'], tags=regra['tag'] or '',
+                                       conn=conn, user_id=uid, source='email-auto',
+                                       nicho=regra['nicho'] or None)
+                        if dados['whatsapp']:
+                            conn.execute(
+                                "UPDATE contacts SET whatsapp=%s, updated_at=NOW() "
+                                "WHERE email=%s AND user_id=%s AND (whatsapp IS NULL OR whatsapp='')",
+                                (dados['whatsapp'], dados['email'], uid))
+                        if regra['mailing_id']:
+                            conn.execute(
+                                'INSERT INTO mailing_contacts (mailing_id, email, name, tags) VALUES (%s,%s,%s,%s) '
+                                'ON CONFLICT (mailing_id, email) DO NOTHING',
+                                (regra['mailing_id'], dados['email'], dados['nome'], regra['tag'] or ''))
+                        if regra['sequence_id']:
+                            enroll_contacts_in_sequence(
+                                regra['sequence_id'],
+                                [{'email': dados['email'], 'name': dados['nome']}], conn)
+                        log_activity(dados['email'], 'email_auto_import',
+                                     f"Lead importado automaticamente via regra \"{regra['name']}\"", conn=conn)
+                        conn.execute('UPDATE lead_import_rules SET total_importados = total_importados + 1 WHERE id=%s',
+                                     (regra['id'],))
+                        conn.commit()
+                    except Exception as e:
+                        print(f"[lead-import] falha processando uid {msg_hdr['uid']}: {e}", flush=True)
+                        conn.rollback()
+            finally:
+                try:
+                    imap_conn.logout()
+                except Exception:
+                    pass
+    except Exception as e:
+        print(f"[lead-import] erro geral: {e}", flush=True)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+@app.route('/importar-leads-email')
+@login_required
+def importar_leads_email():
+    uid = _uid()
+    conn = get_db()
+    regras = conn.execute('SELECT * FROM lead_import_rules WHERE user_id=%s ORDER BY id DESC', (uid,)).fetchall()
+    mailings = conn.execute('SELECT id, name FROM mailings WHERE user_id=%s ORDER BY name', (uid,)).fetchall()
+    sequences = conn.execute("SELECT id, name FROM sequences WHERE user_id=%s ORDER BY name", (uid,)).fetchall()
+    nichos = conn.execute('SELECT name FROM nichos ORDER BY name').fetchall()
+    tem_conta_email = conn.execute('SELECT id FROM email_accounts WHERE user_id=%s AND active=TRUE LIMIT 1', (uid,)).fetchone()
+    conn.close()
+    return render_template('importar_leads_email.html', regras=regras, mailings=mailings,
+                           sequences=sequences, nichos=nichos, tem_conta_email=bool(tem_conta_email))
+
+@app.route('/importar-leads-email/salvar', methods=['POST'])
+@login_required
+def salvar_regra_lead_email():
+    uid = _uid()
+    name = request.form.get('name', '').strip()
+    match_field = request.form.get('match_field', 'remetente').strip()
+    match_value = request.form.get('match_value', '').strip()
+    mailing_id = request.form.get('mailing_id', '').strip() or None
+    sequence_id = request.form.get('sequence_id', '').strip() or None
+    tag = request.form.get('tag', '').strip()
+    nicho = request.form.get('nicho', '').strip()
+    if not name or not match_value or match_field not in ('remetente', 'assunto'):
+        flash('Preencha nome da regra e o valor de busca.', 'danger')
+        return redirect(url_for('importar_leads_email'))
+    conn = get_db()
+    conn.execute(
+        """INSERT INTO lead_import_rules (user_id, name, match_field, match_value, mailing_id, sequence_id, tag, nicho)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (uid, name, match_field, match_value, mailing_id, sequence_id, tag, nicho))
+    conn.commit()
+    conn.close()
+    flash('Regra de importação criada! A partir de agora, emails novos que baterem com ela vão virar contato automaticamente.', 'success')
+    return redirect(url_for('importar_leads_email'))
+
+@app.route('/importar-leads-email/<int:rule_id>/toggle', methods=['POST'])
+@login_required
+def toggle_regra_lead_email(rule_id):
+    conn = get_db()
+    _check_owner('lead_import_rules', rule_id, conn)
+    conn.execute('UPDATE lead_import_rules SET active = NOT active WHERE id=%s', (rule_id,))
+    conn.commit()
+    conn.close()
+    return redirect(url_for('importar_leads_email'))
+
+@app.route('/importar-leads-email/<int:rule_id>/deletar', methods=['POST'])
+@login_required
+def deletar_regra_lead_email(rule_id):
+    conn = get_db()
+    _check_owner('lead_import_rules', rule_id, conn)
+    conn.execute('DELETE FROM lead_import_rules WHERE id=%s', (rule_id,))
+    conn.commit()
+    conn.close()
+    flash('Regra removida.', 'success')
+    return redirect(url_for('importar_leads_email'))
 
 @app.route('/configuracoes/email-account', methods=['POST'])
 def salvar_email_account():
@@ -8972,6 +9177,7 @@ def _start_scheduler():
     _scheduler.add_job(calcular_scores_inativos, 'interval', hours=24)
     _scheduler.add_job(notificar_tarefas_agendadas, 'interval', minutes=15)
     _scheduler.add_job(processar_exclusoes_agendadas, 'interval', hours=24)
+    _scheduler.add_job(processar_importacao_leads_email, 'interval', minutes=10)
     _scheduler.start()
     print("APScheduler iniciado.", flush=True)
 

@@ -153,6 +153,44 @@ def fetch_mailbox(imap_conn, folder='INBOX', page=1, per_page=25, order='desc'):
     return messages, total
 
 
+def fetch_unseen_headers(imap_conn, folder='INBOX'):
+    """Cabeçalhos (uid/remetente/assunto) de TODAS as mensagens não lidas,
+    sem marcar como lidas (BODY.PEEK) — usado pela importação automática de
+    leads por email pra decidir quais mensagens batem com alguma regra
+    ANTES de buscar o corpo completo (que aí sim marca \\Seen)."""
+    status, _ = imap_conn.select(folder, readonly=True)
+    if status != 'OK':
+        return []
+
+    status, data = imap_conn.uid('search', None, 'UNSEEN')
+    if status != 'OK' or not data[0]:
+        return []
+
+    uids = data[0].split()
+    if not uids:
+        return []
+
+    uid_str = b','.join(uids)
+    status, msg_data = imap_conn.uid('fetch', uid_str, '(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])')
+    if status != 'OK':
+        return []
+
+    messages = []
+    i = 0
+    while i < len(msg_data):
+        if isinstance(msg_data[i], tuple):
+            meta_line = msg_data[i][0].decode('utf-8', errors='replace')
+            header_bytes = msg_data[i][1]
+            uid_match = re.search(r'UID\s+(\d+)', meta_line)
+            uid = uid_match.group(1) if uid_match else '0'
+            msg = email.message_from_bytes(header_bytes)
+            from_name, from_email_addr = _parse_addr(msg.get('From', ''))
+            subject = _decode_hdr(msg.get('Subject', ''))
+            messages.append({'uid': uid, 'from_name': from_name, 'from_email': from_email_addr, 'subject': subject})
+        i += 1
+    return messages
+
+
 def fetch_email(imap_conn, uid, folder='INBOX'):
     status, _ = imap_conn.select(folder)
     if status != 'OK':
