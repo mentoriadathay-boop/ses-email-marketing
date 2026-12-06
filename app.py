@@ -3786,6 +3786,41 @@ def _envios_hoje(uid, conn):
         'ultimo_erro_hoje': row['ultimo_erro'] or '',
     }
 
+def _resend_limite():
+    """Limite mensal do plano Resend (a API não informa). Env RESEND_QUOTA; padrão 50000 (Pro)."""
+    try:
+        return int(os.environ.get('RESEND_QUOTA', '50000'))
+    except ValueError:
+        return 50000
+
+def _resend_enviados_ciclo(uid, conn, header_val=None):
+    """Enviados no ciclo mensal do Resend (renova no dia RESEND_CICLO_DIA, padrão 26).
+    Usa o contador oficial do Resend (header x-resend-monthly-quota) quando vier;
+    senão conta os envios reais registrados aqui (campanhas + cadências)."""
+    if header_val is not None:
+        try:
+            return int(header_val)
+        except (TypeError, ValueError):
+            pass
+    try:
+        dia = int(os.environ.get('RESEND_CICLO_DIA', '26'))
+    except ValueError:
+        dia = 26
+    row = conn.execute(
+        """WITH ini AS (
+             SELECT CASE WHEN EXTRACT(DAY FROM CURRENT_DATE) >= %s
+               THEN date_trunc('month', CURRENT_DATE) + (%s - 1) * INTERVAL '1 day'
+               ELSE date_trunc('month', CURRENT_DATE) - INTERVAL '1 month' + (%s - 1) * INTERVAL '1 day'
+             END AS d)
+           SELECT COUNT(*) AS n FROM (
+             SELECT cl.sent_at FROM campaign_logs cl JOIN campaigns c ON c.id=cl.campaign_id
+               WHERE c.user_id=%s AND cl.status='sent' AND cl.sent_at >= (SELECT d FROM ini)
+             UNION ALL
+             SELECT sl.sent_at FROM sequence_logs sl JOIN sequences s ON s.id=sl.sequence_id
+               WHERE s.user_id=%s AND sl.status='sent' AND sl.sent_at >= (SELECT d FROM ini)
+           ) x""", (dia, dia, dia, uid, uid)).fetchone()
+    return row['n'] or 0
+
 @app.route('/api/verificar-ses')
 def api_verificar_ses():
     cfg = _get_send_config()
@@ -3802,12 +3837,16 @@ def api_verificar_ses():
             if resp.status_code >= 300:
                 return jsonify({'ok': False, 'erro': f'Erro Resend: {resp.status_code} — {(resp.text or "")[:300]}'}), 500
             data = resp.json() or {}
+            conn2 = get_db()
+            usados_ciclo = _resend_enviados_ciclo(_uid(), conn2, resp.headers.get('x-resend-monthly-quota'))
+            conn2.close()
             dominios = [d.get('name') for d in (data.get('data') or [])]
             verificados = [d.get('name') for d in (data.get('data') or []) if d.get('status') == 'verified']
             return jsonify({'ok': True,
                 'emails_verificados': verificados,
                 'dominios': dominios,
-                'quota_diaria': 100,
+                # Créditos = limite do plano − enviados no ciclo (número vivo).
+                'quota_diaria': max(_resend_limite() - usados_ciclo, 0),
                 'taxa_por_segundo': 0,
                 'provedor': 'Resend',
                 'plano': None,
