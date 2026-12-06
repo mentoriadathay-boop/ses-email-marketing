@@ -27,7 +27,7 @@
   </div>
   <div class="col-md-3">
     <div class="stat-card" style="background:linear-gradient(135deg,#f59e0b,#d97706)">
-      <div class="opacity-75 small mb-1">Quota Diaria SES</div>
+      <div class="opacity-75 small mb-1">Créditos Disponíveis</div>
       <div class="fs-3 fw-bold" id="quota-valor">—</div>
     </div>
   </div>
@@ -73,15 +73,16 @@
   </div>
 </div>
 
-<!-- Status SES -->
+<!-- Status do provedor de envio -->
 <div class="card mb-4">
-  <div class="card-body d-flex align-items-center gap-3">
+  <div class="card-body d-flex align-items-center gap-3 flex-wrap">
     <div id="ses-status-icon" class="fs-4">&#9711;</div>
-    <div id="ses-status-text" class="text-muted small">Verificando conexao com Amazon SES...</div>
+    <div id="ses-status-text" class="text-muted small">Verificando conexão com o provedor de envio...</div>
     <button class="btn btn-sm btn-outline-secondary ms-auto" onclick="verificarSES()">
-      <i class="bi bi-arrow-clockwise"></i> Verificar SES
+      <i class="bi bi-arrow-clockwise"></i> Verificar Conexão
     </button>
   </div>
+  <div id="ses-plano-aviso" class="card-body border-top py-2 small text-warning d-none"></div>
 </div>
 
 <!-- Charts -->
@@ -269,16 +270,33 @@ function verificarSES() {
     .then(data => {
       if (data.ok) {
         document.getElementById('ses-status-icon').innerHTML = '<span style="color:#10b981">&#9679;</span>';
+        let erroTxt = data.erros_hoje > 0
+          ? ` &bull; <span class="text-danger">Erros hoje: <strong>${data.erros_hoje}</strong></span>`
+          : '';
         document.getElementById('ses-status-text').innerHTML =
-          `<strong class="text-success">Amazon SES conectado.</strong> ` +
-          `Quota: <strong>${data.quota_diaria.toLocaleString()}</strong>/dia &bull; ` +
-          `Enviados hoje: <strong>${data.enviados_hoje}</strong> &bull; ` +
-          `Dominios: ${data.dominios.join(', ') || 'nenhum verificado'}`;
+          `<strong class="text-success">${data.provedor} conectado.</strong> ` +
+          `Créditos: <strong>${data.quota_diaria.toLocaleString()}</strong> &bull; ` +
+          `Enviados hoje: <strong>${data.enviados_hoje}</strong>${erroTxt}`;
         document.getElementById('quota-valor').textContent = data.quota_diaria.toLocaleString();
+
+        const avisoEl = document.getElementById('ses-plano-aviso');
+        if (data.plano === 'free') {
+          avisoEl.classList.remove('d-none');
+          avisoEl.innerHTML =
+            '<i class="bi bi-exclamation-triangle me-1"></i>' +
+            'Seu plano Brevo é o <strong>Gratuito</strong>, que permite enviar só <strong>300 emails por dia</strong> ' +
+            '(mesmo tendo créditos sobrando). Se você mandou mais que isso hoje, o restante não saiu — ' +
+            'só volta a enviar amanhã, ou mude pra um plano pago no site do Brevo.';
+        } else if (data.erros_hoje > 0 && data.ultimo_erro_hoje) {
+          avisoEl.classList.remove('d-none');
+          avisoEl.innerHTML = `<i class="bi bi-exclamation-triangle me-1"></i>Último erro de hoje: ${data.ultimo_erro_hoje}`;
+        } else {
+          avisoEl.classList.add('d-none');
+        }
       } else {
         document.getElementById('ses-status-icon').innerHTML = '<span style="color:#5B2A6E">&#9679;</span>';
         document.getElementById('ses-status-text').innerHTML =
-          `<span class="text-danger">Erro SES: ${data.erro}</span>`;
+          `<span class="text-danger">Erro na conexão: ${data.erro}</span>`;
       }
     });
 }
