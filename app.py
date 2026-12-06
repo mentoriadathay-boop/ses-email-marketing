@@ -3743,9 +3743,34 @@ def api_progresso(campaign_id):
     conn.close()
     return jsonify({'total': c['total_contacts'], 'sent': c['sent'], 'errors': c['errors'], 'status': c['status'], 'logs': []})
 
+def _envios_hoje(uid, conn):
+    """Conta envios/erros de HOJE somando campanhas avulsas + cadências (as duas fontes reais de envio)."""
+    row = conn.execute(
+        """SELECT
+             COUNT(*) FILTER (WHERE status='sent') AS enviados,
+             COUNT(*) FILTER (WHERE status='error') AS erros,
+             (ARRAY_AGG(error_message ORDER BY sent_at DESC) FILTER (WHERE status='error'))[1] AS ultimo_erro
+           FROM (
+             SELECT cl.status, cl.sent_at, cl.error_message FROM campaign_logs cl
+               JOIN campaigns c ON c.id = cl.campaign_id
+               WHERE c.user_id=%s AND cl.sent_at >= CURRENT_DATE
+             UNION ALL
+             SELECT sl.status, sl.sent_at, sl.error_message FROM sequence_logs sl
+               JOIN sequences s ON s.id = sl.sequence_id
+               WHERE s.user_id=%s AND sl.sent_at >= CURRENT_DATE
+           ) x""", (uid, uid)).fetchone()
+    return {
+        'enviados_hoje': row['enviados'] or 0,
+        'erros_hoje': row['erros'] or 0,
+        'ultimo_erro_hoje': row['ultimo_erro'] or '',
+    }
+
 @app.route('/api/verificar-ses')
 def api_verificar_ses():
     cfg = _get_send_config()
+    conn = get_db()
+    contagem_hoje = _envios_hoje(_uid(), conn)
+    conn.close()
     if cfg['provider'] == 'resend':
         if not cfg['resend_api_key']:
             return jsonify({'ok': False, 'erro': 'Resend selecionado mas sem chave de API. Configure em Configurações.'}), 500
@@ -3762,10 +3787,11 @@ def api_verificar_ses():
                 'emails_verificados': verificados,
                 'dominios': dominios,
                 'quota_diaria': 100,
-                'enviados_hoje': 0,
                 'taxa_por_segundo': 0,
                 'provedor': 'Resend',
-                'conta': cfg['sender_email'] or ''})
+                'plano': None,
+                'conta': cfg['sender_email'] or '',
+                **contagem_hoje})
         except Exception as e:
             return jsonify({'ok': False, 'erro': f'Resend não configurado: {str(e)}'}), 500
 
@@ -3778,14 +3804,16 @@ def api_verificar_ses():
         account = account_api.get_account()
         plan = account.plan[0] if account.plan else None
         quota_diaria = plan.credits if plan and hasattr(plan, 'credits') else 0
+        plano_tipo = plan.type if plan and hasattr(plan, 'type') else None
         return jsonify({'ok': True,
             'emails_verificados': [account.email],
             'dominios': [],
             'quota_diaria': quota_diaria,
-            'enviados_hoje': 0,
             'taxa_por_segundo': 0,
             'provedor': 'Brevo',
-            'conta': account.email})
+            'plano': plano_tipo,
+            'conta': account.email,
+            **contagem_hoje})
     except ApiException as e:
         return jsonify({'ok': False, 'erro': f'Erro Brevo: {e.status} — {e.reason}'}), 500
     except Exception as e:
