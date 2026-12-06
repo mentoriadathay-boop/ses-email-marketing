@@ -1442,6 +1442,27 @@ def _save_send_config(provider, brevo_api_key=None, resend_api_key=None, sender_
     conn.close()
 
 
+def _post_with_retry(url, headers, payload, max_retries=5):
+    """POST com retry em erro 429 (limite de requisições por segundo) —
+    a Resend, por padrão, aceita só 2 requisições/segundo mesmo em planos
+    pagos (é um limite de taxa, não de cota mensal/diária), e um envio em
+    lote sem pausa esbarra nisso quase imediatamente. Respeita o header
+    Retry-After quando o provedor manda; senão usa backoff exponencial."""
+    import time as _time
+    for attempt in range(max_retries):
+        resp = http_requests.post(url, headers=headers, json=payload, timeout=30)
+        if resp.status_code != 429:
+            return resp
+        if attempt == max_retries - 1:
+            return resp
+        wait = resp.headers.get('Retry-After')
+        try:
+            wait = float(wait)
+        except (TypeError, ValueError):
+            wait = 0.5 * (2 ** attempt)
+        _time.sleep(min(wait, 10))
+    return resp
+
 def _send_via_active_provider(to_list, subject, html_body, sender_email=None, sender_name=None,
                                reply_to_email=None, reply_to_name=None, attachments=None,
                                cc=None, bcc=None, headers=None):
@@ -1475,10 +1496,10 @@ def _send_via_active_provider(to_list, subject, html_body, sender_email=None, se
             payload['headers'] = headers
         if attachments:
             payload['attachments'] = [{'filename': a['name'], 'content': a['content_b64']} for a in attachments]
-        resp = http_requests.post(
+        resp = _post_with_retry(
             'https://api.resend.com/emails',
             headers={'Authorization': f'Bearer {cfg["resend_api_key"]}', 'Content-Type': 'application/json'},
-            json=payload, timeout=30)
+            payload=payload)
         if resp.status_code >= 300:
             raise RuntimeError(f'Resend {resp.status_code}: {(resp.text or "")[:500]}')
         return resp.json() if resp.text else {}
@@ -1501,10 +1522,10 @@ def _send_via_active_provider(to_list, subject, html_body, sender_email=None, se
         payload['headers'] = headers
     if attachments:
         payload['attachment'] = [{'name': a['name'], 'content': a['content_b64']} for a in attachments]
-    resp = http_requests.post(
+    resp = _post_with_retry(
         'https://api.brevo.com/v3/smtp/email',
         headers={'accept': 'application/json', 'content-type': 'application/json', 'api-key': cfg['brevo_api_key']},
-        json=payload, timeout=30)
+        payload=payload)
     if resp.status_code >= 300:
         raise RuntimeError(f'Brevo {resp.status_code}: {(resp.text or "")[:500]}')
     return resp.json() if resp.text else {}

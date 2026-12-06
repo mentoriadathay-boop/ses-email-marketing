@@ -275,11 +275,10 @@ function _submitExclusaoConta(actionUrl) {
             <div class="po-body d-flex justify-content-between align-items-center">
               <div>
                 <div class="fw-semibold">Brevo {% if send_cfg.provider == 'brevo' %}<span class="badge bg-success ms-1">Em uso</span>{% endif %}</div>
-                <div class="small text-muted">plano gratuito</div>
+                <div class="small text-muted">plano gratuito: 300 emails/dia</div>
               </div>
               <div class="text-end">
-                <div class="fw-bold text-warning">300 emails/dia</div>
-                <div class="small text-muted">≈ 9.000 emails/mês grátis</div>
+                <div class="small text-muted">Limites dependem do seu plano na Brevo</div>
               </div>
             </div>
           </label>
@@ -290,11 +289,10 @@ function _submitExclusaoConta(actionUrl) {
             <div class="po-body d-flex justify-content-between align-items-center">
               <div>
                 <div class="fw-semibold">Resend {% if send_cfg.provider == 'resend' %}<span class="badge bg-success ms-1">Em uso</span>{% endif %}</div>
-                <div class="small text-muted">plano gratuito</div>
+                <div class="small text-muted">plano gratuito: 3.000 emails/mês, até 100/dia</div>
               </div>
               <div class="text-end">
-                <div class="fw-bold text-warning">3.000 emails/mês</div>
-                <div class="small text-muted">limite de 100 emails/dia</div>
+                <div class="small text-muted">Limites dependem do seu plano na Resend</div>
               </div>
             </div>
           </label>
@@ -328,7 +326,7 @@ function _submitExclusaoConta(actionUrl) {
           <i class="bi bi-chevron-up me-1"></i>Como configurar o Resend
         </button>
         <div id="instrResend" class="small text-muted mb-3 bg-light rounded p-3">
-          <div class="badge bg-warning text-dark mb-2">Plano grátis: 3.000 emails/mês — até 100 emails/dia</div>
+          <div class="badge bg-warning text-dark mb-2">Plano grátis: 3.000 emails/mês — até 100 emails/dia. Em qualquer plano (inclusive pago), a Resend também limita a <strong>2 requisições por segundo</strong> por padrão — envios em lote são enviados aos poucos pra respeitar isso.</div>
           <ol class="mb-0 ps-3">
             <li>Crie uma conta gratuita em <a href="https://resend.com" target="_blank">resend.com</a></li>
             <li>Vá em <strong>Domains → Add Domain</strong> e adicione o domínio de onde os emails vão sair</li>
