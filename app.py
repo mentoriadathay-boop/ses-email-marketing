@@ -429,6 +429,7 @@ def init_db():
             updated_at TIMESTAMP DEFAULT NOW(),
             CONSTRAINT send_provider_config_singleton CHECK (id = 1)
         )''',
+        '''ALTER TABLE send_provider_config ADD COLUMN IF NOT EXISTS resend_desde TIMESTAMP''',
         '''CREATE TABLE IF NOT EXISTS cached_emails (
             id SERIAL PRIMARY KEY,
             user_id INTEGER,
@@ -1430,14 +1431,23 @@ def _save_send_config(provider, brevo_api_key=None, resend_api_key=None, sender_
     existing = conn.execute('SELECT * FROM send_provider_config WHERE id=1').fetchone()
     new_brevo = _encrypt_password(brevo_api_key) if brevo_api_key else (existing['brevo_api_key'] if existing else '')
     new_resend = _encrypt_password(resend_api_key) if resend_api_key else (existing['resend_api_key'] if existing else '')
+    # Momento em que o Resend passou a ser o provedor ativo (base da contagem de
+    # créditos). Mantém o valor anterior se já era Resend; zera se saiu do Resend.
+    try:
+        ja_resend = bool(existing and existing['provider'] == 'resend' and existing['resend_desde'])
+    except (KeyError, IndexError):
+        ja_resend = False
     conn.execute(
-        """INSERT INTO send_provider_config (id, provider, brevo_api_key, resend_api_key, sender_email, sender_name, updated_at)
-           VALUES (1, %s, %s, %s, %s, %s, NOW())
+        """INSERT INTO send_provider_config (id, provider, brevo_api_key, resend_api_key, sender_email, sender_name, updated_at, resend_desde)
+           VALUES (1, %s, %s, %s, %s, %s, NOW(), CASE WHEN %s='resend' THEN NOW() ELSE NULL END)
            ON CONFLICT (id) DO UPDATE SET
                provider=EXCLUDED.provider, brevo_api_key=EXCLUDED.brevo_api_key,
                resend_api_key=EXCLUDED.resend_api_key, sender_email=EXCLUDED.sender_email,
-               sender_name=EXCLUDED.sender_name, updated_at=NOW()""",
-        (provider, new_brevo, new_resend, sender_email or '', sender_name or ''))
+               sender_name=EXCLUDED.sender_name, updated_at=NOW(),
+               resend_desde=CASE WHEN EXCLUDED.provider<>'resend' THEN NULL
+                                 WHEN %s THEN send_provider_config.resend_desde
+                                 ELSE NOW() END""",
+        (provider, new_brevo, new_resend, sender_email or '', sender_name or '', provider, ja_resend))
     conn.commit()
     conn.close()
 
@@ -3807,11 +3817,17 @@ def _resend_enviados_ciclo(uid, conn, header_val=None):
     except ValueError:
         dia = 26
     row = conn.execute(
-        """WITH ini AS (
+        """WITH ciclo AS (
              SELECT CASE WHEN EXTRACT(DAY FROM CURRENT_DATE) >= %s
                THEN date_trunc('month', CURRENT_DATE) + (%s - 1) * INTERVAL '1 day'
                ELSE date_trunc('month', CURRENT_DATE) - INTERVAL '1 month' + (%s - 1) * INTERVAL '1 day'
-             END AS d)
+             END AS d),
+           ini AS (
+             -- só conta o que saiu DEPOIS que o Resend virou o provedor ativo
+             -- (envios antigos pelo Brevo não consomem a cota do Resend)
+             SELECT GREATEST((SELECT d FROM ciclo),
+                    COALESCE((SELECT COALESCE(resend_desde, updated_at) FROM send_provider_config WHERE id=1),
+                             (SELECT d FROM ciclo))) AS d)
            SELECT COUNT(*) AS n FROM (
              SELECT cl.sent_at FROM campaign_logs cl JOIN campaigns c ON c.id=cl.campaign_id
                WHERE c.user_id=%s AND cl.status='sent' AND cl.sent_at >= (SELECT d FROM ini)
