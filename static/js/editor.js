@@ -246,6 +246,67 @@ function insertImageToHtmlByEl(btn) {
 }
 
 // ─────────────────────────────────────────────
+// Vídeo do YouTube — emails não tocam vídeo de verdade (quase nenhum
+// cliente de email suporta <video>/<iframe>), então inserimos uma
+// miniatura clicável com um botão de "play" por cima; ao clicar, abre
+// o vídeo no YouTube numa nova aba.
+// ─────────────────────────────────────────────
+function _extractYoutubeId(url) {
+  const m = String(url || '').match(/(?:youtube(?:-nocookie)?\.com\/(?:watch\?(?:.*&)?v=|embed\/|shorts\/|v\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
+  return m ? m[1] : null;
+}
+
+function _buildYoutubeEmbedHtml(videoId) {
+  const watchUrl = 'https://www.youtube.com/watch?v=' + videoId;
+  const thumbUrl = 'https://img.youtube.com/vi/' + videoId + '/hqdefault.jpg';
+  return '\n<table role="presentation" cellpadding="0" cellspacing="0" border="0" align="center" style="margin:16px auto;max-width:480px;">\n' +
+    '  <tr><td>\n' +
+    '    <a href="' + watchUrl + '" target="_blank" style="text-decoration:none;display:block;position:relative;">\n' +
+    '      <img src="' + thumbUrl + '" width="480" alt="Assistir vídeo no YouTube" style="display:block;width:100%;max-width:480px;height:auto;border-radius:8px;">\n' +
+    '      <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);">\n' +
+    '        <tr><td style="width:68px;height:48px;background:#212121;opacity:0.85;border-radius:12px;text-align:center;vertical-align:middle;">\n' +
+    '          <div style="display:inline-block;width:0;height:0;border-top:10px solid transparent;border-bottom:10px solid transparent;border-left:16px solid #fff;margin-left:4px;"></div>\n' +
+    '        </td></tr>\n' +
+    '      </table>\n' +
+    '    </a>\n' +
+    '    <div style="text-align:center;margin-top:8px;">\n' +
+    '      <a href="' + watchUrl + '" target="_blank" style="font-size:13px;color:#FF0000;text-decoration:none;font-weight:bold;">&#9654; Assistir no YouTube</a>\n' +
+    '    </div>\n' +
+    '  </td></tr>\n' +
+    '</table>\n';
+}
+
+function _promptYoutubeHtml() {
+  const url = prompt('Cole o link do vídeo do YouTube (ex: https://www.youtube.com/watch?v=... ou https://youtu.be/...):');
+  if (!url) return null;
+  const videoId = _extractYoutubeId(url);
+  if (!videoId) {
+    alert('Não consegui identificar o vídeo nesse link. Use um link do tipo https://www.youtube.com/watch?v=... ou https://youtu.be/...');
+    return null;
+  }
+  return _buildYoutubeEmbedHtml(videoId);
+}
+
+function insertYoutubeVideo(containerId) {
+  const quill = _quillMap.get(containerId);
+  if (!quill) return;
+  const html = _promptYoutubeHtml();
+  if (!html) return;
+  const range = quill.getSelection(true);
+  quill.clipboard.dangerouslyPasteHTML(range ? range.index : quill.getLength(), html);
+}
+
+function insertYoutubeVideoToHtmlByEl(btn) {
+  const ta = btn.closest('.html-wrap').querySelector('textarea');
+  if (!ta) return;
+  const html = _promptYoutubeHtml();
+  if (!html) return;
+  const pos = ta.selectionStart || ta.value.length;
+  ta.value = ta.value.slice(0, pos) + html + ta.value.slice(pos);
+  ta.focus();
+}
+
+// ─────────────────────────────────────────────
 // Inserir {nome} no cursor
 // ─────────────────────────────────────────────
 function insertNome(containerId) {
@@ -803,6 +864,7 @@ function initStepEditor(stepDiv) {
   // Botões extras do passo
   stepDiv.querySelector('.btn-insert-nome')?.setAttribute('onclick', `insertNome('${containerId}')`);
   stepDiv.querySelector('.btn-upload-imagem')?.setAttribute('onclick', `uploadImageToEditor('${containerId}')`);
+  stepDiv.querySelector('.btn-insert-video')?.setAttribute('onclick', `insertYoutubeVideo('${containerId}')`);
   stepDiv.querySelector('.btn-tab-visual')?.setAttribute('id', `tab-btn-visual-${containerId}`);
   stepDiv.querySelector('.btn-tab-visual')?.setAttribute('onclick', `editorTab('visual','${containerId}','${textareaId}')`);
   stepDiv.querySelector('.btn-tab-html')?.setAttribute('id', `tab-btn-html-${containerId}`);
