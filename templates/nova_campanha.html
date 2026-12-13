@@ -192,6 +192,10 @@
                       onclick="inserirTopicos('quill-main','textarea-main')">
                 <i class="bi bi-list-check me-1"></i>Tópicos
               </button>
+              <button type="button" class="btn btn-outline-primary btn-sm"
+                      onclick="inserirVideoYoutube('quill-main','textarea-main')">
+                <i class="bi bi-youtube me-1"></i>Vídeo do YouTube
+              </button>
             </div>
           </div>
 
@@ -1159,6 +1163,12 @@ function inserirTopicos(quillContainerId, textareaId) {
     <span style="color:#444;">frase explicativa que detalha o item.</span>
   </li>
 </ul>`;
+  _inserirNoEditor(quillContainerId, textareaId, html);
+}
+
+function inserirVideoYoutube(quillContainerId, textareaId) {
+  const html = _promptYoutubeHtml();
+  if (!html) return;
   _inserirNoEditor(quillContainerId, textareaId, html);
 }
 
