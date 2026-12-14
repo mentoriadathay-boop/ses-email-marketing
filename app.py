@@ -2460,7 +2460,7 @@ def processar_campanhas_agendadas():
 
 _PUBLIC_ENDPOINTS = {
     'health', 'setup_page', 'static', 'landing', 'login', 'logout',
-    'webhook_hotmart', 'track_open', 'track_click', 'descadastrar',
+    'webhook_hotmart', 'webhook_resend', 'track_open', 'track_click', 'descadastrar',
     'api_captura', 'ia_chat_landing', 'img_proxy', 'serve_upload',
     'conta_suspensa', 'alterar_senha', 'esqueci_senha',
     'termos', 'privacidade',
@@ -2754,6 +2754,80 @@ def esqueci_senha():
         flash('Se esse email estiver cadastrado, você receberá uma nova senha.', 'info')
         return render_template('esqueci_senha.html')
     return render_template('esqueci_senha.html')
+
+# ── Webhook Resend (rejeições e denúncias → blacklist) ──────────────────────
+# O Resend avisa quando um e-mail volta (bounce) ou é marcado como spam.
+# Sem isso, endereços inexistentes nunca entravam na blacklist e cada nova
+# campanha tentava de novo, subindo a taxa de rejeição da conta.
+# Autenticação: não confiamos no corpo do aviso. Pegamos só o email_id e
+# consultamos o próprio Resend com a nossa chave de API; só bloqueamos se o
+# Resend confirmar o evento e devolver os destinatários.
+
+_RESEND_EVENTOS = {
+    'email.bounced': ('bounced', 'Email inválido (rejeição no Resend)'),
+    'email.complained': ('complained', 'Denúncia de spam (Resend)'),
+}
+
+@csrf.exempt  # webhook externo — validado consultando a API do Resend
+@app.route('/webhook/resend', methods=['POST'])
+@limiter.limit('600 per minute')
+def webhook_resend():
+    data = request.get_json(force=True, silent=True) or {}
+    evento = _RESEND_EVENTOS.get(data.get('type', ''))
+    if not evento:
+        return jsonify({'ok': True, 'ignorado': True})
+    ultimo_evento, motivo = evento
+    info = data.get('data') or {}
+
+    # Rejeição temporária (caixa cheia, servidor fora) não é endereço inválido.
+    if ultimo_evento == 'bounced':
+        tipo = str((info.get('bounce') or {}).get('type', '')).lower()
+        if tipo and tipo not in ('permanent', 'hard'):
+            return jsonify({'ok': True, 'ignorado': 'rejeição temporária'})
+
+    email_id = str(info.get('email_id', '')).strip()
+    if not re.fullmatch(r'[0-9a-fA-F-]{10,64}', email_id):
+        return jsonify({'error': 'email_id inválido'}), 400
+
+    cfg = _get_send_config()
+    chave = cfg.get('resend_api_key') or RESEND_API_KEY
+    if not chave:
+        return jsonify({'error': 'Resend não configurado'}), 503
+    try:
+        r = http_requests.get(f'https://api.resend.com/emails/{email_id}',
+                              headers={'Authorization': f'Bearer {chave}'}, timeout=15)
+    except Exception as e:
+        print(f'[webhook-resend] falha ao consultar {email_id}: {e}', flush=True)
+        return jsonify({'error': 'consulta falhou'}), 503  # Resend tenta de novo
+    if r.status_code == 404:
+        return jsonify({'ok': True, 'ignorado': 'email não encontrado'})
+    if r.status_code >= 300:
+        return jsonify({'error': f'consulta {r.status_code}'}), 503
+    real = r.json() or {}
+    if str(real.get('last_event', '')).lower() != ultimo_evento:
+        app.logger.warning('Webhook Resend não confirmado: %s %s (last_event=%s)',
+                           data.get('type'), email_id, real.get('last_event'))
+        return jsonify({'ok': True, 'ignorado': 'evento não confirmado'})
+
+    destinos = real.get('to') or []
+    if isinstance(destinos, str):
+        destinos = [destinos]
+    bloqueados = []
+    conn = get_db()
+    for d in destinos:
+        m = re.search(r'[^<>\s"]+@[^<>\s"]+', str(d))
+        if not m:
+            continue
+        email = m.group(0).strip().lower()
+        add_to_blacklist(email, motivo, conn)
+        if ultimo_evento == 'bounced':
+            conn.execute("UPDATE contacts SET status='invalido' WHERE LOWER(email)=%s", (email,))
+        log_activity(email, 'unsubscribed', motivo, conn)
+        bloqueados.append(email)
+    conn.commit()
+    conn.close()
+    print(f'[webhook-resend] {data.get("type")} → blacklist: {", ".join(bloqueados)}', flush=True)
+    return jsonify({'ok': True, 'bloqueados': len(bloqueados)})
 
 # ── Webhook Hotmart ──────────────────────────────────────────────────────────
 
