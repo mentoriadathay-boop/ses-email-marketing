@@ -2420,6 +2420,16 @@ def processar_campanhas_agendadas():
     conn.close()
     for campaign in scheduled:
         campaign_id = campaign['id']
+        # Reserva a campanha antes de enviar: se outra cópia do app já pegou,
+        # esta pula. Evita o envio em dobro mesmo se dois agendadores rodarem.
+        conn_r = get_db()
+        reservada = conn_r.execute(
+            "UPDATE campaigns SET status='running' WHERE id=%s AND status='scheduled' RETURNING id",
+            (campaign_id,)).fetchone()
+        conn_r.commit()
+        conn_r.close()
+        if not reservada:
+            continue
         sender = campaign['sender_email']
         subject = campaign['subject']
         body_html = campaign['body']
@@ -9359,10 +9369,38 @@ def processar_exclusoes_agendadas():
         conn.close()
 
 
+# O gunicorn roda 2 workers, e cada um importava o app e ligava seu próprio
+# agendador: campanhas agendadas e cadências saíam DUAS vezes para cada
+# contato (visto em 14/12 nos lotes do Wix). Agora só o worker que pegar
+# este lock do Postgres roda o agendador. Se ele morrer, a conexão cai, o
+# lock é liberado e o outro worker assume no próximo /health.
+_SCHEDULER_LOCK_ID = 7310452
+_scheduler_lock_conn = None
+
+def _acquire_scheduler_lock():
+    global _scheduler_lock_conn
+    if _scheduler_lock_conn is not None and not _scheduler_lock_conn.closed:
+        return True
+    try:
+        c = psycopg2.connect(DATABASE_URL, keepalives=1, keepalives_idle=30,
+                             keepalives_interval=10, keepalives_count=3)
+        c.autocommit = True
+        cur = c.cursor()
+        cur.execute('SELECT pg_try_advisory_lock(%s)', (_SCHEDULER_LOCK_ID,))
+        if cur.fetchone()[0]:
+            _scheduler_lock_conn = c
+            return True
+        c.close()
+    except Exception as e:
+        print(f'[agendador] falha ao pegar o lock: {e}', flush=True)
+    return False
+
 def _start_scheduler():
     global _scheduler
     if _scheduler is not None and _scheduler.running:
         return
+    if not _acquire_scheduler_lock():
+        return  # outro worker já roda o agendador
     _scheduler = BackgroundScheduler(daemon=True)
     _scheduler.add_job(processar_cadencias, 'interval', minutes=30)
     _scheduler.add_job(processar_campanhas_agendadas, 'interval', minutes=5)
