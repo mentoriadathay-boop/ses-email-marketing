@@ -2211,20 +2211,30 @@ def run_campaign(campaign_id, contacts, sender, subject, body_html, sequence_id=
             + f'<img src="{pixel_url}" width="1" height="1" style="display:none;border:0" />'
             + f'<div style="text-align:center;margin-top:24px;font-size:11px;color:#aaa"><a href="{unsub_url}" style="color:#aaa">Descadastrar</a></div>')
 
-        try:
-            send_email_brevo(sender, email, name, subject, body_with_tracking,
-                             campaign_id=campaign_id, sender_name=sender_name)
-            status = 'sent'
-            campaign_progress[campaign_id]['sent'] += 1
-            campaign_progress[campaign_id]['logs'].append({'email': email, 'name': name, 'status': 'sent', 'error': None})
-            conn.execute("UPDATE campaigns SET sent=sent+1 WHERE id=%s", (campaign_id,))
-            log_activity(email, 'email_sent', f'Campanha: {campaign_id}', conn)
-        except Exception as e:
-            err_msg = str(e)
+        if not EMAIL_RE.match(email):
+            # Formato inválido nunca seria aceito pelo provedor — barra aqui com
+            # um motivo claro em vez de deixar virar um 422 genérico do Resend/Brevo
+            # que não diz qual contato falhou (ver /contatos?invalido=1).
             status = 'error'
+            err_msg = f'Email com formato inválido, não enviado: "{email}"'
             campaign_progress[campaign_id]['errors'] += 1
             campaign_progress[campaign_id]['logs'].append({'email': email, 'name': name, 'status': 'error', 'error': err_msg})
             conn.execute("UPDATE campaigns SET errors=errors+1 WHERE id=%s", (campaign_id,))
+        else:
+            try:
+                send_email_brevo(sender, email, name, subject, body_with_tracking,
+                                 campaign_id=campaign_id, sender_name=sender_name)
+                status = 'sent'
+                campaign_progress[campaign_id]['sent'] += 1
+                campaign_progress[campaign_id]['logs'].append({'email': email, 'name': name, 'status': 'sent', 'error': None})
+                conn.execute("UPDATE campaigns SET sent=sent+1 WHERE id=%s", (campaign_id,))
+                log_activity(email, 'email_sent', f'Campanha: {campaign_id}', conn)
+            except Exception as e:
+                err_msg = str(e)
+                status = 'error'
+                campaign_progress[campaign_id]['errors'] += 1
+                campaign_progress[campaign_id]['logs'].append({'email': email, 'name': name, 'status': 'error', 'error': err_msg})
+                conn.execute("UPDATE campaigns SET errors=errors+1 WHERE id=%s", (campaign_id,))
 
         conn.execute(
             "INSERT INTO campaign_logs (campaign_id,contact_email,contact_name,status,error_message) VALUES (%s,%s,%s,%s,%s)",
@@ -2344,21 +2354,26 @@ def processar_cadencias():
                     + f'<img src="{pixel_url}" width="1" height="1" style="display:none;border:0" />'
                     + f'<div style="text-align:center;margin-top:24px;font-size:11px;color:#aaa"><a href="{unsub_url}" style="color:#aaa">Descadastrar</a></div>')
 
-            try:
-                send_email_brevo(sender, email, name, use_subject, body,
-                                 sequence_id=seq_id, step_number=step_num,
-                                 sender_name=get_sender_name(c['seq_user_id']))
-                conn.execute(
-                    'INSERT INTO sequence_logs (sequence_id,contact_email,step_number,status,ab_version) VALUES (%s,%s,%s,%s,%s)',
-                    (seq_id, email, step_num, 'sent', ab_version))
-                conn.execute(
-                    'INSERT INTO send_analytics (contact_email,sent_at) VALUES (%s,%s)',
-                    (email, now))
-                log_activity(email, 'email_sent', f'Cadência {seq_id}, passo {step_num} (versão {ab_version})', conn)
-            except Exception as e:
+            if not EMAIL_RE.match(email):
                 conn.execute(
                     'INSERT INTO sequence_logs (sequence_id,contact_email,step_number,status,error_message,ab_version) VALUES (%s,%s,%s,%s,%s,%s)',
-                    (seq_id, email, step_num, 'error', str(e), ab_version))
+                    (seq_id, email, step_num, 'error', f'Email com formato inválido, não enviado: "{email}"', ab_version))
+            else:
+                try:
+                    send_email_brevo(sender, email, name, use_subject, body,
+                                     sequence_id=seq_id, step_number=step_num,
+                                     sender_name=get_sender_name(c['seq_user_id']))
+                    conn.execute(
+                        'INSERT INTO sequence_logs (sequence_id,contact_email,step_number,status,ab_version) VALUES (%s,%s,%s,%s,%s)',
+                        (seq_id, email, step_num, 'sent', ab_version))
+                    conn.execute(
+                        'INSERT INTO send_analytics (contact_email,sent_at) VALUES (%s,%s)',
+                        (email, now))
+                    log_activity(email, 'email_sent', f'Cadência {seq_id}, passo {step_num} (versão {ab_version})', conn)
+                except Exception as e:
+                    conn.execute(
+                        'INSERT INTO sequence_logs (sequence_id,contact_email,step_number,status,error_message,ab_version) VALUES (%s,%s,%s,%s,%s,%s)',
+                        (seq_id, email, step_num, 'error', str(e), ab_version))
         else:
             conn.execute(
                 'INSERT INTO sequence_logs (sequence_id,contact_email,step_number,status) VALUES (%s,%s,%s,%s)',
@@ -5994,10 +6009,16 @@ def lista_contatos():
     mailing_filter = request.args.get('mailing', '').strip()
     search = request.args.get('q', '')
     sort = request.args.get('sort', 'score')
+    invalido = request.args.get('invalido', '') == '1'
 
     query = '''SELECT c.*, COALESCE(cs.score,0) as current_score
                FROM contacts c LEFT JOIN contact_scores cs ON cs.email=c.email WHERE c.user_id=%s'''
     params = [uid]
+    if invalido:
+        # Emails com formato inválido nunca chegam a sair (provedor rejeita o
+        # envio) — útil pra achar o contato por trás de um erro genérico tipo
+        # "Resend 422: Invalid `to` field" que não diz qual email falhou.
+        query += r" AND c.email !~ '^[a-zA-Z0-9._%%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'"
     if status_filter: query += ' AND c.status=%s'; params.append(status_filter)
     if tag_filter: query += ' AND c.tags ILIKE %s'; params.append(f'%{tag_filter}%')
     if mailing_filter:
@@ -6029,7 +6050,7 @@ def lista_contatos():
     conn.close()
     return render_template('contatos.html', contatos=contatos, all_tags=sorted(all_tags),
                            status_filter=status_filter, tag_filter=tag_filter, search=search, sort=sort,
-                           mailings_list=mailings_list, mailing_filter=mailing_filter)
+                           mailings_list=mailings_list, mailing_filter=mailing_filter, invalido=invalido)
 
 @app.route('/contatos/<path:email>', methods=['GET', 'POST'])
 @login_required

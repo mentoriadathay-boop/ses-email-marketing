@@ -12,8 +12,19 @@
     <a href="{{ url_for('exportar_contatos') }}" class="btn btn-sm btn-outline-secondary">
       <i class="bi bi-download me-1"></i> Exportar CSV
     </a>
+    <a href="{{ url_for('lista_contatos', invalido=1) }}" class="btn btn-sm btn-outline-warning"
+       title="Contatos com email mal formatado — nunca recebem envio, e costumam ser a causa de erros genéricos do provedor (ex: Resend 422 Invalid `to` field)">
+      <i class="bi bi-exclamation-triangle me-1"></i> Emails Inválidos
+    </a>
   </div>
 </div>
+
+{% if invalido %}
+<div class="alert alert-warning d-flex justify-content-between align-items-center py-2 small mb-3">
+  <div><i class="bi bi-exclamation-triangle me-1"></i>Mostrando só contatos com email em formato inválido — eles nunca recebem envio (o provedor rejeita) e geralmente aparecem como erro genérico no painel de status.</div>
+  <a href="{{ url_for('lista_contatos') }}" class="btn btn-sm btn-outline-secondary">Limpar filtro</a>
+</div>
+{% endif %}
 
 <!-- Filtros -->
 <div class="card mb-4">
